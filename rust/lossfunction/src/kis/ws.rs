@@ -110,6 +110,19 @@ pub fn is_regular_session_utc(timestamp: chrono::DateTime<chrono::Utc>) -> bool 
     weekday < 5 && (9 * 60..=15 * 60 + 30).contains(&minutes)
 }
 
+/// Watchdog enforcement window — the regular session minus the last 10
+/// minutes before the close. A quiet close then looks nothing like a stall:
+/// the close auction offers no recovery path and reconnecting there is pure
+/// churn (measured ~300 spurious reconnects/day at 15:30-15:31 KST). Order
+/// fills keep the full [[is_regular_session_utc]] rule.
+pub fn is_tick_watchdog_window_utc(timestamp: chrono::DateTime<chrono::Utc>) -> bool {
+    use chrono::{Datelike, Timelike};
+    let kst = timestamp + chrono::Duration::hours(9);
+    let minutes = kst.hour() * 60 + kst.minute();
+    let weekday = kst.weekday().num_days_from_monday();
+    weekday < 5 && (9 * 60..=15 * 60 + 20).contains(&minutes)
+}
+
 /// Parse one H0STCNT0 data frame into `Quote` domain events.
 pub fn parse_market_data(raw: &str) -> Result<Vec<Quote>, FrameError> {
     let fields: Vec<&str> = raw.split('|').collect();
@@ -396,11 +409,14 @@ impl KisMarketDataClient {
                 Duration::from_secs(8),
                 Duration::from_secs(16),
                 Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(300),
             ],
             sleep: Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
             stale_after: Duration::from_secs(600),
             tick_stall_after: Duration::from_secs(180),
-            session_check: Arc::new(is_regular_session_utc),
+            session_check: Arc::new(is_tick_watchdog_window_utc),
             state: Arc::new(WsLiveness::default()),
         }
     }
@@ -486,6 +502,11 @@ impl KisMarketDataClient {
     /// Disconnects are expected: the loop reconnects with capped backoff.
     pub async fn run(&self) {
         let mut delay_index = 0usize;
+        // Consecutive tick-stall fires WITHOUT any data frame — carried across
+        // connections and grown up the delay ladder so a KIS-side data outage
+        // cannot hot-loop reconnects (measured 14.7k/day on 2026-12-04/09/14,
+        // each cycle issuing a fresh approval key). Reset only by real data.
+        let mut stall_run = 0usize;
         loop {
             let connection = match self.connect.connect(&self.url).await {
                 Ok(connection) => connection,
@@ -532,16 +553,26 @@ impl KisMarketDataClient {
                     Ok(Ok(raw)) => {
                         self.state
                             .mark_message(chrono::Utc::now().timestamp_millis());
+                        let is_data = raw.starts_with("0|") || raw.starts_with("1|");
                         self.handle_raw(&connection, &raw);
+                        if is_data {
+                            stall_run = 0;
+                        }
                     }
                     // recv error = disconnect: desired state replays on the next one.
                     Ok(Err(_)) => break "ws disconnected — reconnecting",
-                    Err(_) => break self.stall_reason(chrono::Utc::now(), connection_started_ms),
+                    Err(_) => {
+                        stall_run += 1;
+                        break self.stall_reason(chrono::Utc::now(), connection_started_ms);
+                    }
                 }
             };
             self.state.mark_connected(false);
             eprintln!("{reason}");
-            (self.sleep)(self.reconnect_delays.first().copied().unwrap_or_default()).await;
+            let backoff_index = stall_run
+                .saturating_sub(1)
+                .min(self.reconnect_delays.len() - 1);
+            (self.sleep)(self.reconnect_delays[backoff_index]).await;
         }
     }
 

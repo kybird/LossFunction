@@ -100,6 +100,21 @@ fn pingpong_detected_in_json_and_plain() {
     assert!(!is_pingpong(r#"{"header": {"tr_id": "H0STCNT0"}}"#));
 }
 
+#[test]
+fn tick_watchdog_window_ends_before_the_close() {
+    use chrono::{TimeZone, Utc};
+    let at = |utc: &str| Utc.datetime_from_str(utc, "%Y-%m-%dT%H:%M:%SZ").unwrap();
+    // 2026-12-16 was a Wednesday; KST = UTC+9.
+    assert!(is_tick_watchdog_window_utc(at("2026-12-16T00:00:00Z"))); // 09:00 KST
+    assert!(is_tick_watchdog_window_utc(at("2026-12-16T06:20:00Z"))); // 15:20 KST
+    assert!(!is_tick_watchdog_window_utc(at("2026-12-16T06:21:00Z"))); // 15:21 KST
+    assert!(!is_tick_watchdog_window_utc(at("2026-12-16T06:30:00Z"))); // 15:30 KST
+    assert!(!is_tick_watchdog_window_utc(at("2026-12-16T22:00:00Z"))); // 07:00 KST
+    assert!(!is_tick_watchdog_window_utc(at("2026-12-19T06:00:00Z"))); // Saturday
+                                                                       // The fill gate keeps the full session rule.
+    assert!(is_regular_session_utc(at("2026-12-16T06:30:00Z"))); // 15:30 KST
+}
+
 /// Scripted connection: delivers queued frames, records sends/pongs, then
 /// errors (disconnect) when the script runs dry.
 struct FakeConnection {
