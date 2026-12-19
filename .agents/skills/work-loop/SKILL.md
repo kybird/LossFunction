@@ -1,20 +1,22 @@
 ---
 name: work-loop
 description: Unattended kanban loop — pick a card, resolve it with objective evidence, park judgment calls and move on. Board is the only task list; converge, don't diverge.
-skill-version: 15
+skill-version: 16
 ---
 # When to use
 
 - A **dedicated unattended session** — user said "루프 돌려" (run the loop) before sleep,
-  or a host scheduler started this session at off-peak. The board is the task list; there
-  is no competing native todo here.
+  a host scheduler started this session at off-peak, or the quota watchdog started it
+  (`llm-wiki watchdog --pick` printed `work` — a card is already claimed). The board is the
+  task list; there is no competing native todo here.
 - Not for ordinary interactive sessions — those should just use `llm-wiki search` and the
   wiki skills.
 
 # Trigger (no daemon — plan.md 4.4)
 
 1. Primary: a human asks, the session runs this skill until the stop rule fires.
-2. Secondary: a host-level scheduler (e.g. ZCode 예약) starts the session at midnight.
+2. Secondary: the quota watchdog — a host automation fires every 15 min from 21:00 to
+   09:00, runs `llm-wiki watchdog --pick`, and only a `work` line starts this skill.
 3. Never build or assume a process supervisor. The loop lives in the session; the board
    lives in files.
 
@@ -30,49 +32,37 @@ skill-version: 15
 
 # Overnight watchdog (쿼터 워치독) — 예약 자동화가 있는 호스트만, 워크스페이스 단위 자가등록
 
-밤샘 무인 실행(호스트 스케줄러 시작 포함)은 쿼터 소진으로 세션이 죽을 수 있다 — 워치독은 쿼터
-복구 후 그 세션을 자동 인계한다. 워치독 자동화는 **워크스페이스 규속**이라 이 스킬이 배달되는
-각 레포 워크스페이스에서 스스로 등록해야 한다(정본 llm-wiki의 등록은 도그푸드 실증일 뿐):
+밤샘 무인 실행은 쿼터 소진·세션 사망으로 끊긴다 — 워치독은 그 밤의 나머지를 이어간다.
+**밤은 보드가 정한다(2026-11-28)**: 무장 스위치는 없다. 살아 있는 세션이 없고 집을 카드가 있으면
+워치독이 이 스킬의 루프를 돈다 — 죽은 세션의 카드(만료 클레임)를 재집해 그 카드를 끝낸 뒤 다음
+카드로 간다. 판정과 시각 계산은 전부 `llm-wiki watchdog`(CLI)이 하고, 발사 프롬프트는 그 첫 줄만
+따른다(`exit …` 멈춤 / `work …` 루프). 세션도 발사 프롬프트도 TASK.md·보드를 직접 읽어 판단하지
+않는다 — 판정을 산문에 두면 모델마다 다르게 읽히고, 밤은 그 틈으로 샌다.
 
-1. **부트스트랩(이 워크스페이스에 워치독이 없을 때 1회)**: 호스트에 예약 자동화 도구(ZCode
-   CronCreate/CronList 등)가 없으면 이 섹션 전체를 건너뛴다. 있으면 자동화 목록에 "쿼터
-   워치독"이 이미 있는지 확인하고, 없으면 아래 템플릿의 `<WS>`를 이 워크스페이스 루트
-   절대경로로 치환해 등록한다 — 제목 "쿼터 살아나면 밤샘 작업 재개 워치독 (21시~09시, 15분
-   주기)", cron `*/15 21-23,0-8 * * *`, recurring. 함께 `<WS>/.zcode/overnight/`에 TASK.md
-   스캐폴드(최상단 `status:` 줄 + `## 현재 작업` + `## resume 지침`)와 빈 heartbeat.txt를
-   만들고, `.zcode/`가 git에 잡히면 .gitignore에 추가한다.
-2. **매 밤샘 시작**: TASK.md의 status를 `running`으로, "현재 작업"과 "resume 지침"(체크포인트 =
-   진행 중 카드와 활동 로그, 이어가는 방법)을 채운다.
-3. **루프 중**: 카드 1장을 마칠 때마다(한 카드가 15분을 넘으면 중간 단계마다도) heartbeat.txt에
-   현재 시각(`YYYY-MM-DD HH:MM:SS`) 한 줄을 append한다.
-4. **정지 규칙으로 루프를 끝낼 때** status를 `done`으로 돌려놓는다.
+1. **부트스트랩(밤샘 루프를 시작할 때마다 1회 점검)**: 호스트에 예약 자동화 도구(ZCode
+   CronList·CronCreate·CronUpdate 등)가 없으면 이 섹션 전체를 건너뛴다. 있으면 워크스페이스
+   루트에서 `llm-wiki watchdog register`를 실행한다 — 등록할 제목·cron·프롬프트를 **완성형**으로
+   출력하고 제어 파일(`.zcode/overnight/TASK.md`)을 만든다.
+   - `Unknown command`로 실패하면(CLI 구버전): 등록·갱신하지 말고 "npm update -g
+     @kybird/llm-wiki 필요"만 보고하고 끝낸다.
+   - 자동화 목록 전체에서 제목에 `워치독`이 든 것을 **전부** 고른다. 프롬프트 본문은 읽지 않는다.
+   - 없으면: 출력된 title·cron·prompt를 그대로 CronCreate한다(recurring).
+   - 있으면: 제목이 출력된 title과 한 글자라도 다른 것은 같은 id로 title·cron·prompt를 전부
+     출력값으로 덮어쓴다(CronUpdate). 둘 이상이면 하나만 남긴다. 갱신 도구가 없으면 삭제 후
+     재등록하고, 둘 다 못 하면 사실만 보고한다. **등록본은 등록 시점 프롬프트의 복사본이다** —
+     이 스킬을 갱신해도 저절로 안 바뀐다.
+2. **루프 중 세션이 직접 쓰는 생존 신호는 하나** — 긴 카드의 클레임 갱신(규칙 6). 보드 명령을
+   칠 때마다 활동 로그에 시각이 남고, 워치독은 그것과 살아 있는 클레임·최근 llm-wiki 명령·추적
+   파일 수정을 보고 세션이 살아 있는지 판단한다. 적을 것이 없다.
+3. **밤에 이 워크스페이스가 조용해야 하면**: `llm-wiki watchdog hold "사유"` — 워치독은
+   `exit hold`만 내고 종료하고 `llm-wiki board`에 걸려 있다고 뜬다. 풀려면
+   `llm-wiki watchdog release`. 달리고 있는 루프를 멈추는 스위치는 아니다 — 그건 세션을 중단한다.
 
-원리: **발사 성공 자체가 쿼터 생존 신호** — 쿼터 소진 중엔 발사가 모델 호출에서 실패(비용 0)하고
-15분마다 재발사, 복구 후 첫 성공 발사가 stale heartbeat(20분 이상)를 보고 CLAIM+10분 재확인
-뒤 resume 지침대로 인계한다. stale 20분 > 주기 15분이라 살아 있는 세션과 절대 겹치지 않는다.
-
-워치독 발사 프롬프트 템플릿(등록 시 `<WS>` 치환, 경로 구분자는 호스트 규칙을 따름):
-
-```
-밤샘 작업 쿼터 워치독 실행이다. 아래 절차를 순서대로 그대로 수행하라.
-1. <WS>/.zcode/overnight/TASK.md을 읽는다. 파일이 없거나 status가 'inactive' 또는 'done'이면:
-   어떤 작업도 하지 말고 "워치독: 할 일 없음" 한 줄만 출력하고 즉시 종료한다.
-2. status가 'running'이면 <WS>/.zcode/overnight/heartbeat.txt를 확인한다(파일이 없으면 비어있는
-   것으로 본다). 마지막 줄의 타임스탬프가 현재 시각 기준 20분 이내면 다른 세션이 작업 중인
-   것이므로 "워치독: 작업 세션 생존 확인" 한 줄만 출력하고 종료한다.
-3. heartbeat가 비어있거나 마지막 기록이 20분 이상 경과했으면: heartbeat.txt에
-   "CLAIM <현재 시각 YYYY-MM-DD HH:MM:SS>" 줄을 append하고, Bash로 sleep 600을 실행해 10분
-   대기한다(이때 Bash timeout 파라미터를 660000ms로 설정할 것). 대기 후 heartbeat.txt를 다시
-   읽어 CLAIM 줄보다 최신 타임스탬프 줄이 새로 생겼으면 "워치독: 세션 인계 불필요" 한 줄 출력하고
-   종료한다.
-4. 그래도 아무도 활동하지 않으면: TASK.md의 "## resume 지침" 섹션에 적힌 지시에 따라 작업을
-   이어서 수행한다. 수행 중에는 5분 이상 공백이 생기지 않게 단계마다 heartbeat.txt에 현재 시각을
-   append하고, 완료되면 TASK.md의 status를 'done'으로 수정한 뒤 "워치독: 작업 인계 완료"라고
-   보고한다.
-참고: 이 실행이 여기까지 도달했다는 것 자체가 모델 쿼터가 살아있다는 뜻이다. 쿼터 소진 상태면
-이 실행은 모델 호출 단계에서 실패하고 비용 없이 다음 주기로 넘어간다. TASK.md가 inactive인
-평소에는 절대 다른 작업을 시작하지 마라.
-```
+원리(불변): **발사 성공 자체가 쿼터 생존 신호** — 쿼터 소진 중엔 발사가 모델 호출에서 실패(비용 0)하고
+15분마다 재발사, 복구 후 첫 성공 발사가 판정을 다시 내린다. 살아 있는 세션의 신호는 넷 — 살아 있는
+클레임(board.yml `claim_timeout_minutes`, 기본 60분), 최근 20분 안의 보드 활동·llm-wiki 명령·추적
+파일 수정. 넷 다 없을 때만 보드가 밤을 결정한다. 매 발사의 판정은 `.zcode/overnight/watchdog.log`에
+쌓인다 — 밤에 왜 안 돌았는지는 그 로그와 `llm-wiki board`를 본다.
 
 # Loop graph
 
@@ -133,9 +123,14 @@ pick → work → 판정 ─ done / handoff / abandon / supersede / unpick(반�
    wall you are about to hit already has an abandoned card or an anti-pattern page, skip
    or supersede — same wall twice in one night is the failure the wiki exists to prevent.
 
-6. **Renew the claim.** A claim expires (board.yml `claim_timeout_minutes`, default 1h).
-   On a long card, `llm-wiki card edit <제목> --renew-claim` before the timeout, or
-   another loop instance will reclaim the card under you.
+6. **Renew the claim.** A claim expires (board.yml `claim_timeout_minutes`, default 1h) —
+   and an expired claim is exactly how the night watchdog and other loops learn a session
+   died: they re-pick the card and keep going. On a card that will run long, renew before
+   the deadline `pick` printed: `llm-wiki card edit <제목> --renew-claim`. If yours already
+   expired, re-pick (`llm-wiki pick --claim <이름> --card "<제목>"`); if the answer is
+   `클레임 중`, the card is now someone else's — read its Notes (`RECLAIMED` line), do not
+   finish or edit it, and pick the next card. Board commands themselves are your liveness
+   signal (the watchdog reads board activity), so there is nothing else to keep writing.
 
 7. **Worktrees share one board.** The board is a project resource, not a branch resource:
    from a linked worktree, every `pick`/`done`/`card` writes the **primary worktree's**

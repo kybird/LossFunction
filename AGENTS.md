@@ -92,6 +92,7 @@ Note 지시서(`card edit --note`)는 필수 세 항목을 갖춘다:
 | Sanity check of the knowledge base | `wiki-lint` skill or `llm-wiki lint` |
 | Planning work (person present) | `kanban-plan` skill → cards via `llm-wiki card new "<title>"`. A plan that splits into 2+ cards gets **one milestone card** (`--kind milestone`; members carry `--milestone` at creation — scope is sealed at plan time); milestones are never picked and auto-complete when all members terminate |
 | Unattended execution | `work-loop` skill → `llm-wiki pick --claim <name>`, park judgment calls with `handoff` |
+| Loop died at night (quota) | the quota watchdog resumes it — `llm-wiki watchdog --pick` decides; its **first line** is the contract (`exit …` = hands off, print it and stop; `work …` = a card is already claimed, run the `work-loop` skill). Nothing to arm: with no live session (a live claim, board activity / an llm-wiki command / a tracked-file edit in the last 20 min) the board decides the night. Silence a workspace with `llm-wiki watchdog hold "why"` |
 | Watching the board (human) | `llm-wiki monitor` — read-only live view (claims, elapsed, gates, terminal pile, milestones) at `http://127.0.0.1:4747` |
 
 ## Rules
