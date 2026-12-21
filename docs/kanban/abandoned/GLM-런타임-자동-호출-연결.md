@@ -1,9 +1,10 @@
 ---
 title: GLM 런타임 자동 호출 연결
-status: todo
+status: abandoned
 ordinal: 30000
 created: 2026-11-24
 milestone: 무소속
+discard_reason: 오너 기각(2026-12-19): LossFunction이 도는 VPC에는 hermes-agent가 상주한다 — 런타임이 GLM을 스스로 호출하는 대신, 헤르메스가 사용할 API/명령어 세트를 앱 쪽에서 여는 방향이 맞다. 헤르메스 연동 카드(Hermes 내부 모니터링·제어 연동)와 방향을 합친다.
 ---
 
 ## Goal

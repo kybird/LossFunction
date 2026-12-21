@@ -67,6 +67,24 @@ Docker 단일 컨테이너 + SQLite 볼륨 + PowerShell 배포 스크립트.
 - 금고 서버(Vaultwarden)와 공유 박스: 메모리 상한과 loopback 포트로
   격리. 풀스택 확장 시 별도 인스턴스 필요.
 
+## 제어 엔드포인트 신뢰 경계 (오너 판정 2026-12-20)
+
+- 런타임의 제어 API(`/control/*` — 킬스위치·백필·전략 제어)와 관측 API
+  (`/api/status`, `/healthz`)는 **in-app 인증이 없다**. 방어선은 배포가 소유한다:
+  1. 호스트 노출은 `127.0.0.1:18080` 루프백 바인딩뿐 (SSH 터널 외 접근 불가).
+  2. 컨테이너 간: docker `phoenix-internal` 네트워크(external, deploy.ps1가 멱등
+     생성·hermes 편입)에 닿는 컨테이너만 `http://lossfunction:8080` 도달 가능.
+- **오너 판정(2026-12-20): 네트워크 경계로 확정** — 단일 테넌트 박스(자기
+  컨테이너들만)에서 네트워크 자체가 신뢰 경계다. 토큰 인증은 미실시.
+- 재검토 조건: 다른 소유자의 컨테이너가 phoenix-internal에 편입되는 순간 토큰
+  인증 카드를 만든다(그때까지 미연기).
+- **주문 권한도 같은 경계(2026-12-20 오너 확장 판정)**: `POST /control/order`로
+  hermes가 주문을 낼 수 있다 — 전략 루프와 **동일한** Runtime 리스크 게이트
+  (킬스위치·노셔널·수량·그로스·일손실)와 동일한 주문·체결·포지션 영속성을 통과하며
+  시도마다 `control.order` 감사가 남는다. 두 번째 게이트를 만들지 않는다 — 게이트가
+  둘이면 어느 쪽도 정본이 아니다. LLM 에이전트에 주문 권한을 주는 프롬프트 인젝션
+  표면은 오너 수용 기록, 킬스위치(`/control/kill-switch`)가 최후 방어.
+
 ## Related
 
 [[windows-polluted-service-env]], [[order-lifecycle]], [[fail-loud]]

@@ -314,3 +314,27 @@
 {"ts":"2026-12-19T02:00:00.503Z","action":"unpicked","title":"GLM 런타임 자동 호출 연결","detail":"오너 지시로 일괄 정지(2026-12-19) — 서브에이전트가 실제로 시작되지 않아 작업 없음, 클레임 해제"}
 {"ts":"2026-12-19T02:00:00.765Z","action":"unpicked","title":"분봉 수집 경로 — 기간별시세(분) 클라이언트·적재","detail":"오너 지시로 일괄 정지(2026-12-19) — 서브에이전트가 실제로 시작되지 않아 작업 없음, 클레임 해제"}
 {"ts":"2026-12-19T02:00:01.024Z","action":"unpicked","title":"Hermes 내부 모니터링·제어 연동","detail":"오너 지시로 일괄 정지(2026-12-19) — 서브에이전트가 실제로 시작되지 않아 작업 없음, 클레임 해제"}
+{"ts":"2026-12-19T12:21:27.813Z","action":"abandoned","title":"GLM 런타임 자동 호출 연결","detail":"오너 기각(2026-12-19): LossFunction이 도는 VPC에는 hermes-agent가 상주한다 — 런타임이 GLM을 스스로 호출하는 대신, 헤르메스가 사용할 API/명령어 세트를 앱 쪽에서 여는 방향이 맞다. 헤르메스 연동 카드(Hermes 내부 모니터링·제어 연동)와 방향을 합친다."}
+{"ts":"2026-12-19T12:22:42.669Z","action":"claimed","title":"배포를 WSL Docker 빌드·전송으로 전환","actor":"zcode"}
+{"ts":"2026-12-19T12:22:43.152Z","action":"claimed","title":"KIS 토큰 디스크 캐시 — 공식 샘플 패턴 이관","actor":"zcode"}
+{"ts":"2026-12-19T12:30:52.493Z","action":"done","title":"KIS 토큰 디스크 캐시 — 공식 샘플 패턴 이관"}
+{"ts":"2026-12-19T12:37:47.777Z","action":"done","title":"배포를 WSL Docker 빌드·전송으로 전환"}
+{"ts":"2026-12-19T12:39:12.222Z","action":"claimed","title":"피닉스 데모 DB 증가율 관찰","actor":"zcode"}
+{"ts":"2026-12-19T12:39:38.040Z","action":"done","title":"피닉스 데모 DB 증가율 관찰"}
+{"ts":"2026-12-19T12:39:43.330Z","action":"claimed","title":"Hermes 내부 모니터링·제어 연동","actor":"zcode"}
+{"ts":"2026-12-19T12:53:44.367Z","action":"handoff","title":"Hermes 내부 모니터링·제어 연동","detail":"AC3 제어 신뢰 경계 결정이 필요합니다 — 현재 /control/* (킬스위치·백필 등)는 인증 없이 phoenix-internal 네트워크 도달 컨테이너만 호출 가능(네트워크 경계). (a) 네트워크 경계로 확정(단일 테넌트 박스, 추가 조치 없음 — 문서화만) (b) 토큰 인증 추가(헤더 시크릿, 구현 카드로 분해). 어느 쪽으로 문서화할까요?"}
+{"ts":"2026-12-19T12:57:15.471Z","action":"claimed","title":"분봉 수집 경로 — 기간별시세(분) 클라이언트·적재","actor":"zcode"}
+{"ts":"2026-12-19T13:23:43.225Z","action":"handoff","title":"분봉 수집 경로 — 기간별시세(분) 클라이언트·적재","detail":"AC1 '컬럼 실측'과 AC3 '범위 실측'은 실도메인 1회 호출이 필요합니다(공식 문서 대조+wiremock 계약테스트는 완료 — stck_cntg_hour/oprc/hgpr/lwpr/prpr/cntg_vol, 소급 상한 약 1년). 오너 런처(금고 크레드)로 'lossfunction --backfill-minutes 1'을 실전 도메인에서 1회 실행해 실측하시겠습니까? 조회 전용 경로라 주문 불가입니다. 성공 시 AC1·AC3 체크 후 done 처리합니다."}
+{"ts":"2026-12-19T13:30:06.247Z","action":"claimed","title":"잔고·당일체결 REST 실증","actor":"zcode"}
+{"ts":"2026-12-19T13:35:31.635Z","action":"handoff","title":"잔고·당일체결 REST 실증","detail":"오너 런처 준비됐습니다: powershell -ExecutionPolicy Bypass -File scripts\\dev\\verify-kis-reads.ps1 — 실전 AppKey/AppSecret(마스킹 입력)+계좌번호만 넣으면 잔고·당일체결 GET 조회를 원시 형상까지 출력합니다(주문 불가 경로, 미저장). 출력을 회신해 주시면 위키 승격 + 종결합니다."}
+{"ts":"2026-12-20T09:29:07.517Z","action":"done","title":"Hermes 내부 모니터링·제어 연동"}
+{"ts":"2026-12-20T09:29:07.591Z","action":"milestone-done","title":"상시 가동 운영 정비","detail":"멤버 4장 전원 종결 — 작업 완결·판정 별도(verdict)"}
+{"ts":"2026-12-20T09:34:18.616Z","action":"done","title":"잔고·당일체결 REST 실증"}
+{"ts":"2026-12-20T09:35:10.371Z","action":"milestone-verdict","title":"상시 가동 운영 정비","detail":"adopted — 4개 멤버 전부 실측 종결 — 토큰 위생·배포 속도·데이터 수명·감시층이 운영 관행으로 정착(완료 기록: docs/kanban/DONE-상시-가동-운영-정비.md). 재검토 조건: Hermes 토큰(타 소유자 컨테이너 편입 시), DB 관찰(증가율 급변 시)."}
+{"ts":"2026-12-20T10:05:53.650Z","action":"done","title":"분봉 수집 경로 — 기간별시세(분) 클라이언트·적재"}
+{"ts":"2026-12-20T10:20:01.441Z","action":"created","title":"헤르메스 주문 엔드포인트 — /control/order"}
+{"ts":"2026-12-20T10:20:02.032Z","action":"claimed","title":"헤르메스 주문 엔드포인트 — /control/order","actor":"zcode"}
+{"ts":"2026-12-20T10:36:39.456Z","action":"done","title":"헤르메스 주문 엔드포인트 — /control/order"}
+{"ts":"2026-12-20T10:56:21.915Z","action":"created","title":"실전 런타임 배선 + 모드 전환 기능"}
+{"ts":"2026-12-20T10:56:22.925Z","action":"claimed","title":"실전 런타임 배선 + 모드 전환 기능","actor":"zcode"}
+{"ts":"2026-12-20T11:22:25.867Z","action":"done","title":"실전 런타임 배선 + 모드 전환 기능"}
