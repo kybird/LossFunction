@@ -232,3 +232,219 @@ async fn window_bounds_are_inclusive_and_trimmed() {
     assert_eq!(bars.len(), 1);
     assert_eq!(bars[0].close.to_string(), "101");
 }
+
+// --- Minute bars (FHKST03010230, inquire-time-dailychartprice) ---
+// Verified against the official backtester (kis_backtest/providers/kis/data.py):
+// params FID_COND_MRKT_DIV_CODE=J, FID_INPUT_ISCD, FID_INPUT_HOUR_1 (HHMMSS
+// time cursor walked backward from 153000), FID_INPUT_DATE_1 (YYYYMMDD),
+// FID_PW_DATA_INCU_YN=Y, FID_FAKE_TICK_INCU_YN=""; output2 rows read
+// stck_cntg_hour/stck_oprc/stck_hgpr/stck_lwpr/stck_prpr/cntg_vol; max 120
+// rows per call; minute bars retained ~1 year (소급 상한).
+
+fn minute_body(times_prices: &[(&str, &str, i64)]) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = times_prices
+        .iter()
+        .map(|(time, close, volume)| {
+            serde_json::json!({
+                "stck_cntg_hour": time,
+                "stck_oprc": close,
+                "stck_hgpr": close,
+                "stck_lwpr": close,
+                "stck_prpr": close,
+                "cntg_vol": volume.to_string(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "rt_cd": "0", "output1": {}, "output2": rows })
+}
+
+/// The full day arrives through time-cursor pages: first page ends at
+/// 15:30:00 and is full (120 rows), so the cursor moves to the page's
+/// earliest time; a short final page stops the walk.
+#[tokio::test]
+async fn minute_bars_walk_time_cursor_pages() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+
+    let full_page: Vec<(String, String, i64)> = (0..120)
+        .map(|i| {
+            let time =
+                chrono::NaiveTime::from_hms_opt(15, 30, 0).unwrap() - chrono::TimeDelta::minutes(i);
+            (time.format("%H%M%S").to_string(), "100".into(), 1)
+        })
+        .collect();
+    let full_ref: Vec<(&str, &str, i64)> = full_page
+        .iter()
+        .map(|(t, p, v)| (t.as_str(), p.as_str(), *v))
+        .collect();
+
+    // Page 1: cursor 153000 -> full page, earliest 13:31:00
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .and(query_param("FID_INPUT_HOUR_1", "153000"))
+        .and(query_param("FID_INPUT_DATE_1", "20261218"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(minute_body(&full_ref)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Page 2: cursor 133100 (the earliest of page 1) -> short page -> stop
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .and(query_param("FID_INPUT_HOUR_1", "133100"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(minute_body(&[("093000", "101", 2), ("092000", "102", 3)])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let bars = source(server.uri())
+        .await
+        .minute_bars(
+            &symbol(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 122);
+    assert_eq!(bars[0].timeframe, crate::marketdata::Timeframe::Min1);
+    // 09:20:00 KST == 00:20:00 UTC — the earliest bar leads ascending order.
+    assert_eq!(
+        bars[0].timestamp,
+        DateTime::parse_from_rfc3339("2026-12-18T00:20:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc)
+    );
+    assert_eq!(bars[0].close.to_string(), "102");
+    assert_eq!(bars.last().unwrap().volume, 1);
+}
+
+/// A page that reaches the session open (<= 090000) ends the walk even when
+/// it is otherwise full.
+#[tokio::test]
+async fn minute_walk_stops_at_session_open() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    let touching_open: Vec<(&str, &str, i64)> = [("090000", "100", 5)].to_vec();
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(minute_body(&touching_open)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let bars = source(server.uri())
+        .await
+        .minute_bars(
+            &symbol(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(
+        bars[0].timestamp,
+        DateTime::parse_from_rfc3339("2026-12-18T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc)
+    );
+}
+
+/// Missing bar fields fail loudly (wiki: fail-loud) — never silently drop.
+#[tokio::test]
+async fn minute_row_missing_field_fails_loud() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "rt_cd": "0",
+            "output1": {},
+            "output2": [ { "stck_cntg_hour": "093000" } ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = source(server.uri())
+        .await
+        .minute_bars(
+            &symbol(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stck_oprc"), "got: {error}");
+}
+
+/// Weekends: KIS replays the last trading day's bars under the requested
+/// date (measured 2026-12-20 — Sat/Sun both returned Friday's data
+/// verbatim). The source must refuse instead of storing phantom bars:
+/// zero HTTP calls, empty result.
+#[tokio::test]
+async fn minute_bars_refuses_weekend_dates() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(minute_body(&[("093000", "100", 1)])),
+        )
+        .expect(0) // the refusal must happen before any chart HTTP call
+        .mount(&server)
+        .await;
+
+    for date in [
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(), // Saturday
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(), // Sunday
+    ] {
+        let bars = source(server.uri())
+            .await
+            .minute_bars(&symbol(), date)
+            .await
+            .unwrap();
+        assert!(bars.is_empty(), "{date} must yield no bars");
+    }
+}
+
+/// Out-of-session rows (evening/NXT trades, measured 18:00-19:59 KST on
+/// 034020) never reach storage — the regular session is the contract.
+#[tokio::test]
+async fn minute_bars_drop_out_of_session_rows() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(minute_body(&[
+            ("150000", "100", 1), // in session
+            ("180500", "999", 2), // evening — dropped
+            ("085900", "888", 3), // pre-open — dropped
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let bars = source(server.uri())
+        .await
+        .minute_bars(
+            &symbol(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].close.to_string(), "100");
+}

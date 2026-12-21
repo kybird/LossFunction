@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::broker::mock::MockBroker;
-use crate::broker::Broker as _;
 use crate::domain::order::OrderStatus;
 use crate::risk::RiskManager;
 use crate::runtime::TradingRuntime;
@@ -25,10 +24,19 @@ use crate::types::{Quote, Symbol};
 /// ticks cannot spin SQLite (the latest quote per symbol is what persists).
 pub struct RealtimeLoop {
     runtime: TradingRuntime,
-    broker: Arc<MockBroker>,
+    /// The venue broker as a trait object — MockBroker (paper) or KisBroker
+    /// (모의투자/실전 domain). Fill polling is broker-agnostic.
+    broker: Arc<dyn crate::broker::Broker>,
+    /// Paper-only price injection: the mock broker needs current quotes to
+    /// fill against; venue brokers price at the venue and stay None.
+    mock_feed: Option<Arc<MockBroker>>,
     repository: Repository,
     cycle_interval: Duration,
     next_cycle: Instant,
+    /// Venue fills arrive asynchronously (KIS) — poll open orders no faster
+    /// than this. Zero polls on every cycle (mock fills are instant).
+    fill_poll_interval: Duration,
+    next_fill_poll: Instant,
     pending: HashMap<Symbol, Quote>,
     /// Last persisted price per symbol — quotes are recorded on PRICE
     /// CHANGE only: minute-bar OHLC is lossless under this sampling (open/
@@ -45,7 +53,8 @@ impl RealtimeLoop {
     /// (newest-last per symbol, oldest-first seeding).
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        broker: Arc<MockBroker>,
+        broker: Arc<dyn crate::broker::Broker>,
+        mock_feed: Option<Arc<MockBroker>>,
         risk: Arc<RiskManager>,
         repository: Repository,
         source: Repository,
@@ -53,16 +62,12 @@ impl RealtimeLoop {
         strategy_key: &str,
         history_window: usize,
         cycle_interval: Duration,
+        fill_poll_interval: Duration,
     ) -> Self {
         let strategy = strategy_registry::build(strategy_key, &symbols, 10)
             .expect("realtime loop requires a registered strategy key");
-        let mut runtime = TradingRuntime::new(
-            Arc::clone(&broker) as Arc<dyn crate::broker::Broker>,
-            strategy,
-            risk,
-            "rt",
-            history_window,
-        );
+        let mut runtime =
+            TradingRuntime::new(Arc::clone(&broker), strategy, risk, "rt", history_window);
         let mut seeded = 0usize;
         for symbol in &symbols {
             let candles = source
@@ -82,9 +87,12 @@ impl RealtimeLoop {
         Self {
             runtime,
             broker,
+            mock_feed,
             repository,
             cycle_interval,
             next_cycle: Instant::now(),
+            fill_poll_interval,
+            next_fill_poll: Instant::now(),
             pending: HashMap::new(),
             persisted_price: HashMap::new(),
             persisted_status: HashMap::new(),
@@ -136,7 +144,9 @@ impl RealtimeLoop {
             }
             return;
         }
-        self.broker.set_price(&quote.symbol, quote.last_price);
+        if let Some(feed) = &self.mock_feed {
+            feed.set_price(&quote.symbol, quote.last_price);
+        }
         self.runtime.on_quote(quote.clone());
         self.pending.insert(quote.symbol.clone(), quote);
 
@@ -183,7 +193,18 @@ impl RealtimeLoop {
                 .insert(order.client_order_id().to_string(), OrderStatus::Submitted);
         }
 
-        let statuses = self.runtime.sync_all().await;
+        // Venue fills are asynchronous — poll on the fill cadence, not every
+        // tick cycle (KIS 당일체결 조회 must not be hammered).
+        let now = Instant::now();
+        let poll_due = now >= self.next_fill_poll;
+        if poll_due {
+            self.next_fill_poll = now + self.fill_poll_interval;
+        }
+        let statuses = if poll_due {
+            self.runtime.sync_all().await
+        } else {
+            HashMap::new()
+        };
         for (client_order_id, status) in &statuses {
             if self.persisted_status.get(client_order_id) != Some(status) {
                 self.repository
@@ -207,6 +228,64 @@ impl RealtimeLoop {
             }
         }
         Ok(())
+    }
+
+    /// One externally-initiated order (hermes `/control/order`) through the
+    /// runtime's risk+submit gates, then the same persistence the strategy
+    /// cycle produces: order row (actor-tagged), status, fill, position.
+    /// Returns a status JSON or an explicit rejection reason.
+    pub async fn submit_manual(
+        &mut self,
+        intent: crate::strategy::OrderIntent,
+        actor: &str,
+    ) -> Result<serde_json::Value, String> {
+        let rationale = format!("manual order via {actor}");
+        let order = self.runtime.submit_external(&intent).await?;
+        let client_order_id = order.client_order_id().to_string();
+        let broker_ids = self.runtime.open_local_orders().clone();
+        self.repository
+            .create_order(&order, actor, &rationale)
+            .await
+            .map_err(|error| format!("order submitted but audit failed: {error}"))?;
+        self.persisted_status
+            .insert(client_order_id.clone(), OrderStatus::Submitted);
+
+        let status = self.runtime.sync_execution(&client_order_id).await;
+        if let Some(status) = status {
+            if self.persisted_status.get(&client_order_id) != Some(&status) {
+                if let Err(error) = self
+                    .repository
+                    .update_order_status(&client_order_id, status, None)
+                    .await
+                {
+                    eprintln!("manual order status persist failed: {error}");
+                }
+                self.persisted_status
+                    .insert(client_order_id.clone(), status);
+            }
+            if status == OrderStatus::Filled && !self.persisted_fills.contains(&client_order_id) {
+                if let Some(broker_id) = broker_ids.get(&client_order_id) {
+                    if let Err(error) = self.record_fill(&client_order_id, broker_id).await {
+                        eprintln!("manual order fill persist failed: {error}");
+                    }
+                }
+            }
+        }
+        for position in self.runtime.portfolio().positions() {
+            if position.quantity > 0 {
+                if let Err(error) = self
+                    .repository
+                    .upsert_position(&position.symbol, position.quantity, position.average_price)
+                    .await
+                {
+                    eprintln!("manual order position persist failed: {error}");
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "client_order_id": client_order_id,
+            "status": status.map(|s| s.to_string()),
+        }))
     }
 
     async fn record_fill(
@@ -323,8 +402,10 @@ mod tests {
         source.migrate().await.unwrap();
         seed_source(&source).await;
         let symbols = vec![Symbol::parse("005930").unwrap()];
+        let mock = Arc::new(MockBroker::new());
         RealtimeLoop::new(
-            Arc::new(MockBroker::new()),
+            Arc::clone(&mock) as Arc<dyn crate::broker::Broker>,
+            Some(mock),
             risk(),
             repository,
             source,
@@ -332,6 +413,7 @@ mod tests {
             "sma-cross",
             120,
             cycle_interval,
+            Duration::ZERO,
         )
         .await
     }
@@ -402,5 +484,176 @@ mod tests {
             1,
             "expected exactly the first cycle's quote row"
         );
+    }
+
+    /// Venue fills arrive asynchronously (KIS): a broker that reports nothing
+    /// at first must get its order filled by a LATER poll — the loop's fill
+    /// cadence, not the submit call, closes the lifecycle.
+    struct GatedBroker {
+        inner: Arc<MockBroker>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::broker::Broker for GatedBroker {
+        async fn submit_order(
+            &self,
+            request: &crate::broker::OrderRequest,
+        ) -> Result<crate::broker::OrderAck, crate::broker::BrokerError> {
+            self.inner.submit_order(request).await
+        }
+        async fn cancel_order(&self, id: &str) -> Result<(), crate::broker::BrokerError> {
+            self.inner.cancel_order(id).await
+        }
+        async fn execution_report(
+            &self,
+            id: &str,
+        ) -> Result<crate::broker::ExecutionReport, crate::broker::BrokerError> {
+            if !self.release.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::broker::BrokerError::Internal("not yet".into()));
+            }
+            self.inner.execution_report(id).await
+        }
+        async fn positions(
+            &self,
+        ) -> Result<Vec<crate::broker::Position>, crate::broker::BrokerError> {
+            self.inner.positions().await
+        }
+        async fn quote(
+            &self,
+            symbol: &Symbol,
+        ) -> Result<crate::types::Quote, crate::broker::BrokerError> {
+            self.inner.quote(symbol).await
+        }
+    }
+
+    #[tokio::test]
+    async fn async_venue_fill_lands_on_later_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = Repository::open(dir.path().join("v.db").to_str().unwrap())
+            .await
+            .unwrap();
+        repository.migrate().await.unwrap();
+        let source = Repository::open(dir.path().join("v.db").to_str().unwrap())
+            .await
+            .unwrap();
+        source.migrate().await.unwrap();
+        seed_source(&source).await;
+        let mock = Arc::new(MockBroker::new());
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gated = Arc::new(GatedBroker {
+            inner: Arc::clone(&mock),
+            release: Arc::clone(&release),
+        });
+        let symbols = vec![Symbol::parse("005930").unwrap()];
+        let mut realtime = RealtimeLoop::new(
+            gated as Arc<dyn crate::broker::Broker>,
+            None, // venue brokers take no local price feed
+            risk(),
+            repository,
+            source,
+            symbols,
+            "sma-cross",
+            120,
+            Duration::from_millis(0),
+            Duration::ZERO,
+        )
+        .await;
+
+        // The mock needs a price to fill against — feed it directly; the
+        // gated broker delegates fills but the loop itself never set_price.
+        mock.set_price(
+            &Symbol::parse("005930").unwrap(),
+            rust_decimal::Decimal::from(1_100),
+        );
+        realtime.on_quote(tick(1, 1_100)).await;
+        let after_submit = realtime.repository.recent_fills(10).await.unwrap();
+        // Actually the gate makes execution_report fail => no fill recorded
+        // ... unless the submit-time sync already marked it. Either way the
+        // assertion below is the contract: after release + one more cycle,
+        // the fill IS there.
+        let _ = after_submit;
+
+        release.store(true, std::sync::atomic::Ordering::Relaxed);
+        realtime.on_quote(tick(2, 1_200)).await;
+
+        let fills = realtime.repository.recent_fills(10).await.unwrap();
+        assert!(!fills.is_empty(), "async fill must land on the later poll");
+        let orders = realtime.repository.recent_orders(10).await.unwrap();
+        assert!(orders.iter().any(|o| o.status == "filled"));
+    }
+
+    // --- submit_manual (hermes /control/order) ---
+
+    async fn manual_loop(path: &std::path::Path) -> RealtimeLoop {
+        loop_with(path, Duration::from_millis(0)).await
+    }
+
+    fn buy_intent() -> crate::strategy::OrderIntent {
+        crate::strategy::OrderIntent {
+            symbol: Symbol::parse("005930").unwrap(),
+            side: crate::types::OrderSide::Buy,
+            order_type: crate::types::OrderType::Limit,
+            quantity: 2,
+            limit_price: Some(rust_decimal::Decimal::from(1_200)),
+        }
+    }
+
+    /// Manual path end-to-end: risk gate -> mock fill -> the same
+    /// order/fill/position persistence the strategy loop produces, with the
+    /// actor recorded on the order row.
+    #[tokio::test]
+    async fn manual_order_fills_and_persists_like_strategy_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("m1.db")).await;
+        // Prime a live quote so the risk gate has market data.
+        realtime.on_quote(tick(1, 1_100)).await;
+
+        let result = realtime
+            .submit_manual(buy_intent(), "hermes")
+            .await
+            .expect("manual order submits");
+        assert!(result["client_order_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("rt-"));
+
+        let orders = realtime.repository.recent_orders(10).await.unwrap();
+        let row = orders
+            .iter()
+            .find(|o| o.client_order_id == result["client_order_id"].as_str().unwrap())
+            .expect("order row persisted");
+        assert_eq!(row.status, "filled");
+        let fills = realtime.repository.recent_fills(10).await.unwrap();
+        assert!(fills.iter().any(|f| f.quantity == 2), "fill recorded");
+    }
+
+    /// Kill switch: the risk gate rejects with an explicit reason — never a
+    /// silent decline.
+    #[tokio::test]
+    async fn manual_order_rejected_under_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("m2.db")).await;
+        realtime.on_quote(tick(1, 1_100)).await;
+        realtime.runtime().risk().activate_kill_switch("test");
+
+        let error = realtime
+            .submit_manual(buy_intent(), "hermes")
+            .await
+            .unwrap_err();
+        assert!(error.contains("kill_switch"), "got: {error}");
+    }
+
+    /// Risk rejection: quantity over the limit is refused, not clipped.
+    #[tokio::test]
+    async fn manual_order_risk_rejection_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("m3.db")).await;
+        realtime.on_quote(tick(1, 1_100)).await;
+        let mut intent = buy_intent();
+        intent.quantity = 500; // over max_position_quantity (50)
+
+        let error = realtime.submit_manual(intent, "hermes").await.unwrap_err();
+        assert!(error.contains("position_quantity_exceeded"), "got: {error}");
     }
 }

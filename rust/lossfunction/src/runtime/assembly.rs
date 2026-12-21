@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use crate::config::{KisEnvironment, PaperBackend, Settings, TradingMode};
-use crate::kis::auth::{kis_base_url, KisAuth};
+use crate::kis::auth::{kis_base_url, token_store_path, KisAuth};
 use crate::kis::broker::KisBroker;
 use crate::kis::rest::KisRestClient;
 
@@ -78,25 +78,23 @@ fn build_kis(
     settings: &Settings,
     environment: KisEnvironment,
 ) -> Result<Arc<KisBroker>, AssemblyError> {
-    let base_url = kis_base_url(match environment {
+    let environment_label = match environment {
         KisEnvironment::Real => "real",
         KisEnvironment::Mock => "mock",
-    })
-    .to_string();
+    };
+    let base_url = kis_base_url(environment_label).to_string();
     let http = reqwest::Client::new();
     let auth = KisAuth::new(
         base_url.clone(),
         settings.kis_app_key.expose().to_string(),
         settings.kis_app_secret.expose().to_string(),
         http.clone(),
-    );
+    )
+    .with_token_store(token_store_path(&settings.database_path, environment_label));
     let rest = KisRestClient::new(
         auth,
         &settings.kis_account_number,
-        match environment {
-            KisEnvironment::Real => "real",
-            KisEnvironment::Mock => "mock",
-        },
+        environment_label,
         base_url,
         http,
         &settings.trading_mode.to_string(),

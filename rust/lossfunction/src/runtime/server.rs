@@ -49,6 +49,10 @@ pub struct AppState {
     /// Realtime WS liveness (connection flag, last frame/tick). None outside
     /// the KIS realtime path.
     pub ws: Option<Arc<crate::kis::ws::WsLiveness>>,
+    /// The realtime trading loop, shared for manual orders (hermes
+    /// `/control/order`). None when no quote loop is assembled (e.g. pure
+    /// demo mode) — the endpoint refuses explicitly then.
+    pub order_loop: Option<Arc<tokio::sync::Mutex<crate::runtime::realtime::RealtimeLoop>>>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -61,7 +65,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/data", get(data_page))
         .route("/audit", get(audit_page))
         .route("/healthz", get(health))
+        .route("/api/status", get(api_status))
+        .route("/api/help", get(api_help))
         .route("/control/kill-switch", post(control_kill_switch))
+        .route("/control/order", post(control_order))
         .route("/control/backfill", post(control_backfill))
         .route("/strategies", get(strategies))
         .route("/symbol/{code}", get(symbol_page))
@@ -86,6 +93,113 @@ async fn health(State(state): State<SharedState>) -> Json<serde_json::Value> {
         "kill_switch": state.risk.kill_switch_active(),
         "kill_reason": state.risk.kill_reason(),
         "uptime_seconds": state.started.elapsed().as_secs(),
+    }))
+}
+
+/// Self-describing API for internal agents (hermes): what exists, how to
+/// call it, what rejections mean. Served by the app itself so the spec is
+/// always the deployed one.
+async fn api_help() -> Json<serde_json::Value> {
+    Json(json!({
+        "service": "lossfunction-runtime",
+        "description": "한국 주식 자동매매 런타임. 모든 제어는 내부 네트워크(phoenix-internal)에서만 도달 가능.",
+        "endpoints": [
+            {
+                "method": "GET", "path": "/healthz",
+                "description": "프로세스 생존 여부. status=ok면 살아 있음."
+            },
+            {
+                "method": "GET", "path": "/api/status",
+                "description": "전체 상태 스냅샷 — 모드·브로커·전략·킬스위치·WS liveness(원시 epoch ms)·포지션·최근 주문/체결·잡 상태."
+            },
+            {
+                "method": "POST", "path": "/control/order",
+                "description": "주문 제출. 전략 루프와 동일한 리스크 게이트를 통과한다.",
+                "body": {
+                    "symbol": "종목코드 6자리 (예: 005930)",
+                    "side": "buy | sell",
+                    "quantity": "수량 (양의 정수)",
+                    "order_type": "limit (기본) | market",
+                    "limit_price": "지정가 (문자열 숫자, limit일 때 필수; market은 생략)"
+                },
+                "example": {"symbol": "005930", "side": "buy", "quantity": 1, "limit_price": "74000"},
+                "success": {"client_order_id": "rt-...", "status": "submitted | filled | ..."},
+                "rejections": {
+                    "kill_switch": "킬스위치 활성 중 — /control/kill-switch로 해제 전까지 전 주문 거부",
+                    "no_quote": "해당 종목의 최신 시세가 없음 (장외 시간 등)",
+                    "stale_market_data": "시세가 너무 오래됨",
+                    "order_notional_exceeded": "주문 금액이 한도 초과",
+                    "position_quantity_exceeded": "보유 수량 한도 초과",
+                    "gross_exposure_exceeded": "총 익스포저 한도 초과",
+                    "daily_loss_limit_exceeded": "당일 손실 한도 도달"
+                },
+                "note": "거래 시간은 09:00-15:30 KST. 모든 시도(성공·거부)는 감사 로그에 control.order로 기록된다."
+            },
+            {
+                "method": "POST", "path": "/control/kill-switch",
+                "description": "긴급 정지(activate=true) / 해제(activate=false). 활성 중엔 전략·수동 주문 전부 거부.",
+                "body": {"activate": true, "reason": "사유 (선택)"}
+            },
+            {
+                "method": "POST", "path": "/control/backfill",
+                "description": "일봉 백필 실행 (조회 전용).",
+                "body": {"years": 5}
+            },
+            {
+                "method": "GET", "path": "/strategies",
+                "description": "등록된 전략 목록."
+            }
+        ]
+    }))
+}
+
+/// Machine-readable snapshot for internal agents (hermes) — the status page's
+/// data as JSON. WS liveness is raw epoch ms (agents compute ages themselves,
+/// unlike the humanized page). Reachable only from the docker internal
+/// network by deployment (loopback binding + user network, no host exposure).
+async fn api_status(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let positions = state.repository.positions().await.unwrap_or_default();
+    let orders = state.repository.recent_orders(20).await.unwrap_or_default();
+    let fills = state.repository.recent_fills(20).await.unwrap_or_default();
+    Json(json!({
+        "trading_mode": state.trading_mode,
+        "broker": state.broker,
+        "strategy": state.strategy_label,
+        "kill_switch": state.risk.kill_switch_active(),
+        "kill_reason": state.risk.kill_reason(),
+        "uptime_seconds": state.started.elapsed().as_secs(),
+        "ws": state.ws.as_ref().map(|ws| json!({
+            "connected": ws.connected(),
+            "last_message_at": ws.last_message_at(),
+            "last_tick_at": ws.last_tick_at(),
+        })),
+        "positions": positions.iter().map(|p| json!({
+            "symbol": p.symbol,
+            "quantity": p.quantity.to_string(),
+            "average_price": p.average_price.to_string(),
+        })).collect::<Vec<_>>(),
+        "orders": orders.iter().map(|o| json!({
+            "client_order_id": o.client_order_id,
+            "symbol": o.symbol,
+            "side": o.side,
+            "quantity": o.quantity.to_string(),
+            "status": o.status,
+            "created_at": o.created_at.to_rfc3339(),
+        })).collect::<Vec<_>>(),
+        "fills": fills.iter().map(|f| json!({
+            "client_order_id": f.client_order_id,
+            "symbol": f.symbol,
+            "side": f.side,
+            "quantity": f.quantity.to_string(),
+            "price": f.price.to_string(),
+            "executed_at": f.executed_at.to_rfc3339(),
+        })).collect::<Vec<_>>(),
+        "jobs": {
+            "backfill": state.backfill.lock().expect("backfill status lock").label(),
+            "backtest": state.backtest.lock().expect("backtest status lock").label(),
+            "screener": state.screen.lock().expect("screener status lock").label(),
+            "optimize": state.optimize.lock().expect("optimize status lock").label(),
+        },
     }))
 }
 
@@ -629,6 +743,104 @@ pub struct KillSwitchCommand {
     pub reason: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct ManualOrderCommand {
+    symbol: String,
+    /// "buy" | "sell"
+    side: String,
+    quantity: i64,
+    /// "limit" | "market" — market orders carry no limit_price.
+    order_type: Option<String>,
+    limit_price: Option<String>,
+}
+
+/// Hermes-initiated order: same risk gates (kill switch, notional, quantity,
+/// gross exposure, daily loss) and the same order/fill/position persistence
+/// as the strategy loop. Reachable only inside the docker internal network
+/// (owner verdict 2026-12-20 — network trust boundary).
+async fn control_order(
+    State(state): State<SharedState>,
+    Json(command): Json<ManualOrderCommand>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let refuse =
+        |status: StatusCode, reason: &str| (status, Json(serde_json::json!({ "error": reason })));
+    let symbol = Symbol::parse(command.symbol.clone())
+        .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad symbol"))?;
+    let side = match command.side.as_str() {
+        "buy" => crate::types::OrderSide::Buy,
+        "sell" => crate::types::OrderSide::Sell,
+        _ => {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "side must be buy|sell",
+            ))
+        }
+    };
+    if command.quantity <= 0 {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "quantity must be positive",
+        ));
+    }
+    let order_type = match command.order_type.as_deref().unwrap_or("limit") {
+        "limit" => crate::types::OrderType::Limit,
+        "market" => crate::types::OrderType::Market,
+        _ => {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "order_type must be limit|market",
+            ))
+        }
+    };
+    let limit_price = match (&command.limit_price, order_type) {
+        (Some(raw), _) => Some(
+            rust_decimal::Decimal::from_str_exact(raw)
+                .map_err(|_| refuse(StatusCode::UNPROCESSABLE_ENTITY, "bad limit_price"))?,
+        ),
+        (None, crate::types::OrderType::Limit) => {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "limit order needs limit_price",
+            ))
+        }
+        (None, _) => None,
+    };
+    let Some(loop_) = state.order_loop.clone() else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no trading loop assembled",
+        ));
+    };
+    let intent = crate::strategy::OrderIntent {
+        symbol,
+        side,
+        order_type,
+        quantity: command.quantity,
+        limit_price,
+    };
+    let result = loop_.lock().await.submit_manual(intent, "hermes").await;
+    let _ = state
+        .repository
+        .record_event(
+            "control.order",
+            "hermes",
+            &serde_json::json!({
+                "symbol": command.symbol,
+                "side": command.side,
+                "quantity": command.quantity,
+                "outcome": match &result {
+                    Ok(value) => value.clone(),
+                    Err(reason) => serde_json::json!({ "rejected": reason }),
+                },
+            }),
+        )
+        .await;
+    match result {
+        Ok(value) => Ok(Json(value)),
+        Err(reason) => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, &reason)),
+    }
+}
+
 async fn control_kill_switch(
     State(state): State<SharedState>,
     Json(command): Json<KillSwitchCommand>,
@@ -750,12 +962,155 @@ mod tests {
             optimize: Arc::new(std::sync::Mutex::new(BackfillStatus::Idle)),
             candle_source: repository.clone(),
             ws: None,
+            order_loop: None,
         }
     }
 
     async fn body_text(body: Body) -> String {
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// /control/order without a trading loop refuses explicitly (503) —
+    /// never a silent no-op.
+    #[tokio::test]
+    async fn order_endpoint_refuses_without_trading_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(Arc::new(state(tmp.path()).await));
+        let request = Request::post("/control/order")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"symbol": "005930", "side": "buy", "quantity": 1,
+                                   "limit_price": "1000"})
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        assert_eq!(
+            body["error"],
+            serde_json::json!("no trading loop assembled")
+        );
+    }
+
+    /// /control/order through a real (paper) loop: buy 2 at a quoted price
+    /// fills via the mock broker, lands in orders/fills, and the attempt is
+    /// audited — the hermes trading path end-to-end.
+    #[tokio::test]
+    async fn order_endpoint_paper_fills_and_audits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = state(tmp.path()).await;
+        // The page-state risk window is 30s; the priming quote carries a
+        // fixed (old) timestamp — relax staleness so the gate sees it.
+        raw.risk = std::sync::Arc::new(crate::risk::RiskManager::with_clock(
+            crate::risk::RiskLimits {
+                max_order_notional: rust_decimal::Decimal::from(10_000_000),
+                max_position_quantity: 50,
+                max_gross_exposure: rust_decimal::Decimal::from(30_000_000),
+                daily_loss_limit: rust_decimal::Decimal::from(500_000),
+                stale_quote_max_age: chrono::TimeDelta::weeks(100),
+            },
+            chrono::Utc::now,
+        ));
+        // Build the same loop realtime.rs tests use: seeded source + paper
+        // broker, then prime a live quote through the risk gate's map.
+        let repository = Repository::open(tmp.path().join("loop.db").to_str().unwrap())
+            .await
+            .unwrap();
+        repository.migrate().await.unwrap();
+        let source = Repository::open(tmp.path().join("loop.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let symbol = Symbol::parse("005930").unwrap();
+        source
+            .upsert_candles(&[crate::marketdata::Bar {
+                symbol: symbol.clone(),
+                timeframe: crate::marketdata::Timeframe::Day,
+                timestamp: chrono::Utc.with_ymd_and_hms(2026, 9, 1, 6, 30, 0).unwrap(),
+                open: rust_decimal::Decimal::from(1_000),
+                high: rust_decimal::Decimal::from(1_000),
+                low: rust_decimal::Decimal::from(1_000),
+                close: rust_decimal::Decimal::from(1_000),
+                volume: 0,
+            }])
+            .await
+            .unwrap();
+        let mock = std::sync::Arc::new(crate::broker::mock::MockBroker::new());
+        let mut loop_ = crate::runtime::realtime::RealtimeLoop::new(
+            std::sync::Arc::clone(&mock) as std::sync::Arc<dyn crate::broker::Broker>,
+            Some(mock),
+            std::sync::Arc::clone(&raw.risk),
+            repository,
+            source,
+            vec![symbol.clone()],
+            "sma-cross",
+            120,
+            std::time::Duration::from_millis(0),
+            std::time::Duration::ZERO,
+        )
+        .await;
+        loop_
+            .on_quote(crate::types::Quote {
+                symbol: symbol.clone(),
+                last_price: rust_decimal::Decimal::from(1_100),
+                timestamp: chrono::Utc.with_ymd_and_hms(2026, 10, 2, 5, 1, 0).unwrap(),
+            })
+            .await;
+        raw.order_loop = Some(std::sync::Arc::new(tokio::sync::Mutex::new(loop_)));
+
+        let app = router(Arc::new(raw));
+        let request = Request::post("/control/order")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"symbol": "005930", "side": "buy", "quantity": 2,
+                                   "limit_price": "1200"})
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        assert_eq!(body["status"], serde_json::json!("filled"));
+
+        // The attempt is audited either way.
+        let shared_state = state(tmp.path()).await; // reopen to read audit
+        let events = shared_state
+            .repository
+            .recent_audit(50)
+            .await
+            .unwrap_or_default();
+        assert!(
+            events.iter().any(|e| e.event_type == "control.order"),
+            "audit row for control.order"
+        );
+    }
+
+    /// /api/status — machine-readable snapshot for internal agents (hermes):
+    /// mode, broker, kill switch, WS liveness (raw epoch ms, not humanized),
+    /// positions, recent orders/fills, and job states.
+    #[tokio::test]
+    async fn api_status_serves_machine_readable_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(Arc::new(state(tmp.path()).await));
+        let response = app
+            .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        assert_eq!(status["trading_mode"], serde_json::json!("paper"));
+        assert_eq!(status["broker"], serde_json::json!("MockBroker"));
+        assert_eq!(status["kill_switch"], serde_json::json!(false));
+        assert_eq!(status["kill_reason"], serde_json::json!(null));
+        assert_eq!(status["ws"], serde_json::json!(null)); // no WS in paper tests
+        assert_eq!(status["positions"], serde_json::json!([]));
+        assert_eq!(status["orders"], serde_json::json!([]));
+        assert_eq!(status["fills"], serde_json::json!([]));
+        assert_eq!(status["jobs"]["backfill"], serde_json::json!("idle"));
     }
 
     #[tokio::test]
@@ -895,6 +1250,7 @@ mod tests {
             app_secret: "s".into(),
             account: "12345678-01".into(),
             base_url_override: Some("http://127.0.0.1:9".into()),
+            token_store_path: None,
         });
         let shared: SharedState = Arc::new(raw);
         let app = router(Arc::clone(&shared));
@@ -1270,5 +1626,32 @@ mod tests {
         let suggestions = repository.strategy_suggestions().await.unwrap();
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].0, "sma-cross");
+    }
+
+    #[tokio::test]
+    async fn help_describes_order_schema_and_rejections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(Arc::new(state(tmp.path()).await));
+        let response = app
+            .oneshot(Request::get("/api/help").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let help: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        let order = help["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == "/control/order")
+            .expect("order endpoint documented");
+        assert_eq!(order["body"]["symbol"], "종목코드 6자리 (예: 005930)");
+        assert!(order["rejections"]["kill_switch"].is_string());
+        assert!(order["rejections"]["no_quote"].is_string());
+        assert!(help["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "/control/kill-switch"));
     }
 }

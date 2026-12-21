@@ -28,6 +28,9 @@ pub struct BackfillCredentials {
     /// Tests point this at a dead local port to exercise the failure path
     /// offline; production leaves it None and the environment decides.
     pub base_url_override: Option<String>,
+    /// Disk token-cache location (next to the database); None skips disk
+    /// reuse — backfill re-issues were the 500-storm source (11-20).
+    pub token_store_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -71,12 +74,15 @@ pub async fn run_backfill(
         .clone()
         .unwrap_or_else(|| kis_base_url(&credentials.environment).to_string());
     let http = reqwest::Client::new();
-    let auth = KisAuth::new(
+    let mut auth = KisAuth::new(
         base_url.clone(),
         credentials.app_key.clone(),
         credentials.app_secret.clone(),
         http.clone(),
     );
+    if let Some(path) = &credentials.token_store_path {
+        auth = auth.with_token_store(path.clone());
+    }
     let rest = KisRestClient::new(
         auth,
         &credentials.account,
@@ -162,6 +168,7 @@ mod tests {
             app_secret: "test-secret".into(),
             account: "12345678-01".into(),
             base_url_override: Some("http://127.0.0.1:9".into()), // nothing listens
+            token_store_path: None,
         }
     }
 

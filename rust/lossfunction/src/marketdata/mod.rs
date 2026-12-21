@@ -22,12 +22,14 @@ use crate::types::{Price, Symbol};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timeframe {
     Day,
+    Min1,
 }
 
 impl Timeframe {
     pub fn as_str(self) -> &'static str {
         match self {
             Timeframe::Day => "day",
+            Timeframe::Min1 => "min1",
         }
     }
 }

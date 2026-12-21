@@ -200,6 +200,32 @@ impl TradingRuntime {
         )
     }
 
+    /// The shared risk manager (kill switch lives here).
+    pub fn risk(&self) -> &Arc<RiskManager> {
+        &self.risk
+    }
+
+    /// One externally-initiated intent through the same risk + submit gates
+    /// the strategy loop uses — kill switch, notional, quantity, gross
+    /// exposure and daily-loss limits all apply (check_order). Returns the
+    /// submitted order or an explicit machine-readable rejection reason.
+    pub async fn submit_external(&mut self, intent: &OrderIntent) -> Result<Order, String> {
+        let order = self.new_order(intent).map_err(|error| error.to_string())?;
+        if let Err(rejected) = self.risk.check_order(&order, &self.portfolio, &self.quotes) {
+            return Err(rejected.reason.as_str().to_string());
+        }
+        match self.gateway.submit(&mut self.machine, &order).await {
+            Ok(ack) => {
+                self.open_local
+                    .insert(order.client_order_id().to_string(), ack.broker_order_id);
+                Ok(order)
+            }
+            // Timeout/Duplicate park the order in Unknown for reconciliation —
+            // surfaced as an explicit reason, never a silent decline.
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Pull the broker-side execution state for one open local order.
     /// Terminal statuses apply discovered fills and clear the open set.
     pub async fn sync_execution(&mut self, client_order_id: &str) -> Option<OrderStatus> {

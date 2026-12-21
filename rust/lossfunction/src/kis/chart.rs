@@ -31,6 +31,18 @@ const MAX_SPLIT_DEPTH: u8 = 6;
 /// A full page means the window may be hiding older bars.
 const PAGE_LIMIT: usize = 100;
 
+/// Minute bars (주식일별분봉조회). Verified against the official backtester
+/// (kis_backtest/providers/kis/data.py): time-cursor pagination — start at
+/// 15:30:00 KST, next cursor is the earliest `stck_cntg_hour` of the page,
+/// stop at the session open (<= 09:00:00) or a short page. **Max 120 rows
+/// per call; minute bars are retained ~1 year** (소급 상한 — the official
+/// sample's note), so long history must come from tick aggregation.
+const MINUTE_PATH: &str = "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice";
+const MINUTE_TR_ID: &str = "FHKST03010230";
+const MINUTE_PAGE_LIMIT: usize = 120;
+const SESSION_OPEN: &str = "090000";
+const SESSION_CLOSE: &str = "153000";
+
 /// KIS daily-bar source over an existing [`KisRestClient`]. Prices default to
 /// 수정주가 (adjusted) so indicator series stay continuous across 권리락.
 pub struct KisChartSource {
@@ -113,6 +125,94 @@ impl KisChartSource {
         bars.dedup_by(|a, b| a.timestamp == b.timestamp);
         Ok(bars)
     }
+
+    /// One trading day of 1-minute bars for `date` (KST calendar date),
+    /// oldest first. Pages backward from the 15:30 close via the
+    /// `FID_INPUT_HOUR_1` time cursor — the endpoint has no tr_cont.
+    ///
+    /// Refuses weekends: KIS replays the last trading day's bars under the
+    /// requested date (measured 2026-12-20 — Sat/Sun both served Friday
+    /// verbatim), and the response carries no date field to detect the
+    /// replay client-side. Holiday dates share the same limitation — run
+    /// backfills for trading days only. Rows outside the regular session
+    /// (evening/NXT trades measured 18:00-19:59 KST) are dropped.
+    pub async fn minute_bars(
+        &self,
+        symbol: &Symbol,
+        date: NaiveDate,
+    ) -> Result<Vec<Bar>, MarketDataError> {
+        use chrono::Datelike;
+        match date.weekday() {
+            chrono::Weekday::Sat | chrono::Weekday::Sun => return Ok(Vec::new()),
+            _ => {}
+        }
+        let date_param = date.format("%Y%m%d").to_string();
+        let mut cursor = SESSION_CLOSE.to_string();
+        let mut all: Vec<Bar> = Vec::new();
+        loop {
+            let query = [
+                ("FID_COND_MRKT_DIV_CODE", "J".to_string()),
+                ("FID_INPUT_ISCD", symbol.as_str().to_string()),
+                ("FID_INPUT_HOUR_1", cursor.clone()),
+                ("FID_INPUT_DATE_1", date_param.clone()),
+                ("FID_PW_DATA_INCU_YN", "Y".to_string()),
+                ("FID_FAKE_TICK_INCU_YN", String::new()),
+            ];
+            let (body, _) = self
+                .rest
+                .request(
+                    reqwest::Method::GET,
+                    MINUTE_PATH,
+                    MINUTE_TR_ID,
+                    None,
+                    Some(&query),
+                    None,
+                )
+                .await
+                .map_err(|error| MarketDataError::Source(error.to_string()))?;
+            let rows = body
+                .get("output2")
+                .and_then(Value::as_array)
+                .ok_or_else(|| MarketDataError::Source("response missing output2 array".into()))?;
+
+            let page_len = rows.len();
+            let mut bars: Vec<Bar> = rows
+                .iter()
+                // Regular session only — evening/NXT rows (18:00-19:59 KST
+                // measured) are out of contract for this pipeline.
+                .filter(|row| {
+                    let hour = row["stck_cntg_hour"].as_str().unwrap_or_default();
+                    (SESSION_OPEN..=SESSION_CLOSE).contains(&hour)
+                })
+                .map(|row| parse_minute_row(symbol, row, date))
+                .collect::<Result<Vec<_>, _>>()?;
+            if bars.is_empty() {
+                break; // nothing in-session on this page — stop walking
+            }
+            let earliest = bars
+                .iter()
+                .map(|bar| bar.timestamp)
+                .min()
+                .expect("page with rows has an earliest bar");
+            all.append(&mut bars);
+
+            // Cursor = the page's earliest minute; stop conditions mirror
+            // the official backtester: session open reached or short page.
+            let earliest_hhmmss = earliest
+                .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap())
+                .format("%H%M%S")
+                .to_string();
+            if earliest_hhmmss.as_str() <= SESSION_OPEN || page_len < MINUTE_PAGE_LIMIT {
+                break;
+            }
+            cursor = earliest_hhmmss;
+            // Same per-second cap discipline as the daily walk.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        all.sort_by_key(|bar| bar.timestamp);
+        all.dedup_by(|a, b| a.timestamp == b.timestamp);
+        Ok(all)
+    }
 }
 
 fn parse_row(symbol: &Symbol, row: &Value) -> Result<Bar, MarketDataError> {
@@ -145,6 +245,43 @@ fn parse_row(symbol: &Symbol, row: &Value) -> Result<Bar, MarketDataError> {
         volume: field("acml_vol")?
             .parse::<i64>()
             .map_err(|error| MarketDataError::Source(format!("bad acml_vol: {error}")))?,
+    })
+}
+
+/// One minute-bar row. The official backtester combines the requested
+/// `FID_INPUT_DATE_1` with `stck_cntg_hour` (HHMMSS KST) — the row itself
+/// carries no date field. Close is `stck_prpr` (current-price naming), not
+/// the daily chart's `stck_clpr`.
+fn parse_minute_row(symbol: &Symbol, row: &Value, date: NaiveDate) -> Result<Bar, MarketDataError> {
+    let field = |name: &str| -> Result<&str, MarketDataError> {
+        row.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                MarketDataError::Source(format!("bar row missing field {name:?}: {row}"))
+            })
+    };
+    let price = |name: &str| -> Result<Decimal, MarketDataError> {
+        Decimal::from_str(field(name)?)
+            .map_err(|error| MarketDataError::Source(format!("bad price in {name}: {error}")))
+    };
+
+    let time = chrono::NaiveTime::parse_from_str(field("stck_cntg_hour")?, "%H%M%S")
+        .map_err(|error| MarketDataError::Source(format!("bad stck_cntg_hour: {error}")))?;
+    // KST wall time -> UTC (−9h).
+    let timestamp = Utc.from_utc_datetime(&date.and_time(time)) - Duration::hours(9);
+
+    Ok(Bar {
+        symbol: symbol.clone(),
+        timeframe: Timeframe::Min1,
+        timestamp,
+        open: price("stck_oprc")?,
+        high: price("stck_hgpr")?,
+        low: price("stck_lwpr")?,
+        close: price("stck_prpr")?,
+        volume: field("cntg_vol")?
+            .parse::<i64>()
+            .map_err(|error| MarketDataError::Source(format!("bad cntg_vol: {error}")))?,
     })
 }
 

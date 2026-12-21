@@ -53,7 +53,7 @@ pub enum RejectionReason {
 }
 
 impl RejectionReason {
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             RejectionReason::KillSwitch => "kill_switch",
             RejectionReason::NoQuote => "no_quote",

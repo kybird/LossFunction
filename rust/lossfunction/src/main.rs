@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use lossfunction::broker::mock::MockBroker;
-use lossfunction::config::{PaperBackend, Settings};
+use lossfunction::config::Settings;
 use lossfunction::risk::{RiskLimits, RiskManager};
 use lossfunction::runtime::demo::DemoLoop;
 use lossfunction::runtime::realtime::RealtimeLoop;
@@ -125,8 +125,94 @@ async fn matrix_per_symbol(settings: &Settings, symbols_csv: Option<String>) {
     }
 }
 
+async fn backfill_minute_bars(settings: &Settings, days: i64) {
+    use lossfunction::kis::auth::{kis_base_url, token_store_path, KisAuth};
+    use lossfunction::kis::chart::KisChartSource;
+    use lossfunction::kis::rest::KisRestClient;
+
+    if settings.kis_app_key.expose().is_empty() || settings.kis_app_secret.expose().is_empty() {
+        eprintln!("backfill needs KIS_APP_KEY / KIS_APP_SECRET in the environment");
+        std::process::exit(2);
+    }
+    let environment = match settings.kis_environment {
+        lossfunction::config::KisEnvironment::Real => "real",
+        lossfunction::config::KisEnvironment::Mock => "mock",
+    };
+    let base_url = kis_base_url(environment).to_string();
+    let http = reqwest::Client::new();
+    let auth = KisAuth::new(
+        base_url.clone(),
+        settings.kis_app_key.expose().to_string(),
+        settings.kis_app_secret.expose().to_string(),
+        http.clone(),
+    )
+    .with_token_store(token_store_path(&settings.database_path, environment));
+    let rest = KisRestClient::new(
+        auth,
+        &settings.kis_account_number,
+        environment,
+        base_url,
+        http,
+        "backfill-minutes",
+    )
+    .expect("valid account number for the chart client");
+    let source = KisChartSource::new(rest);
+    let repository = Repository::open(&settings.database_path)
+        .await
+        .expect("open sqlite database");
+    repository.migrate().await.expect("run migrations");
+    repository
+        .seed_watchlist(&settings.watchlist)
+        .await
+        .expect("seed watchlist");
+
+    println!(
+        "backfill-minutes: {} symbols x {}d -> {} (domain: {})",
+        settings.watchlist.len(),
+        days,
+        settings.database_path,
+        environment
+    );
+    let today_kst = chrono::Utc::now().date_naive() - chrono::Duration::hours(9);
+    let mut failures = 0usize;
+    for symbol in &settings.watchlist {
+        for offset in 0..days {
+            let date = today_kst - chrono::Duration::days(offset);
+            match source.minute_bars(symbol, date).await {
+                Ok(mut bars) => {
+                    // Look-ahead guard: for today, drop any minute that has
+                    // not fully closed yet (a forming bar is not a bar).
+                    if date == today_kst {
+                        let now = chrono::Utc::now();
+                        bars.retain(|bar| bar.timestamp + chrono::Duration::minutes(1) <= now);
+                    }
+                    if bars.is_empty() {
+                        println!("  {}: {} (non-trading day)", symbol.as_str(), date);
+                        continue;
+                    }
+                    let written = repository.upsert_candles(&bars).await.unwrap_or(0);
+                    println!(
+                        "  {}: {} bars ({} written) for {}",
+                        symbol.as_str(),
+                        bars.len(),
+                        written,
+                        date
+                    );
+                }
+                Err(error) => {
+                    failures += 1;
+                    eprintln!("  {}: {} FAILED: {}", symbol.as_str(), date, error);
+                }
+            }
+        }
+    }
+    if failures > 0 {
+        std::process::exit(1);
+    }
+}
+
 async fn backfill_daily_bars(settings: &Settings, years: i64) {
-    use lossfunction::kis::auth::{kis_base_url, KisAuth};
+    use lossfunction::kis::auth::{kis_base_url, token_store_path, KisAuth};
     use lossfunction::kis::chart::KisChartSource;
     use lossfunction::kis::rest::KisRestClient;
     use lossfunction::marketdata::backfill_daily;
@@ -146,7 +232,8 @@ async fn backfill_daily_bars(settings: &Settings, years: i64) {
         settings.kis_app_key.expose().to_string(),
         settings.kis_app_secret.expose().to_string(),
         http.clone(),
-    );
+    )
+    .with_token_store(token_store_path(&settings.database_path, environment));
     let rest = KisRestClient::new(
         auth,
         &settings.kis_account_number,
@@ -265,6 +352,18 @@ async fn main() {
         return;
     }
 
+    // Read-only minute-bar backfill (FHKST03010230) into candles timeframe
+    // min1. KIS retains minute bars ~1 year; a day that returns nothing is
+    // a non-trading day, not an error. `--backfill-minutes [days]` (default 1).
+    if let Some(position) = std::env::args().position(|arg| arg == "--backfill-minutes") {
+        let days: i64 = std::env::args()
+            .nth(position + 1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        backfill_minute_bars(&settings, days).await;
+        return;
+    }
+
     // Headless walk-forward over every registered strategy — the backtest
     // half of the backtest → paper → live ladder. `--optimize-all [symbols]`
     // (comma-separated codes; default: the stored watchlist).
@@ -293,25 +392,43 @@ async fn main() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(8080);
 
-    let broker: Arc<MockBroker> = match (
-        settings.paper_backend,
-        settings.kis_environment,
-        settings.trading_mode,
-    ) {
-        (PaperBackend::Memory, _, _) => Arc::new(MockBroker::new()),
-        // KIS-backed wiring lands with the KIS client cards; refuse loudly
-        // instead of silently falling back to paper.
-        _ => {
-            eprintln!(
-                "backend {} is not wired in the Rust runtime yet (KIS client cards pending); \
-                 refusing to start — use PAPER_BACKEND=memory",
-                match settings.paper_backend {
-                    PaperBackend::Kis => "kis",
-                    PaperBackend::Memory => unreachable!(),
-                }
-            );
+    // Broker assembly: the settings selector is the single authority (it
+    // enforces the paper->mock-domain and live->confirmed gates again here —
+    // defense in depth). Sim/demo loops stay on the in-process mock.
+    let (assembled_kis, assembled_kind) =
+        lossfunction::runtime::assembly::assemble_broker(&settings).unwrap_or_else(|error| {
+            eprintln!("broker assembly refused: {error:?}");
             std::process::exit(2);
+        });
+    let broker_label = match assembled_kind {
+        lossfunction::runtime::assembly::AssembledBroker::Memory => "MockBroker".to_string(),
+        lossfunction::runtime::assembly::AssembledBroker::Kis { environment } => format!(
+            "KisBroker({})",
+            match environment {
+                lossfunction::config::KisEnvironment::Real => "real",
+                lossfunction::config::KisEnvironment::Mock => "mock",
+            }
+        ),
+    };
+    let (broker, mock_handle): (
+        Arc<dyn lossfunction::broker::Broker>,
+        Option<Arc<MockBroker>>,
+    ) = match assembled_kis {
+        None => {
+            let mock = Arc::new(MockBroker::new());
+            (
+                Arc::clone(&mock) as Arc<dyn lossfunction::broker::Broker>,
+                Some(mock),
+            )
         }
+        Some(kis) => (kis, None),
+    };
+    // Venue fills are asynchronous — poll open orders at a venue-friendly
+    // cadence; the in-process mock fills instantly.
+    let fill_poll_interval = if mock_handle.is_some() {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(2)
     };
 
     let simulation = std::env::var("SIMULATION")
@@ -333,16 +450,20 @@ async fn main() {
     {
         None
     } else {
+        let environment = match settings.kis_environment {
+            lossfunction::config::KisEnvironment::Real => "real",
+            lossfunction::config::KisEnvironment::Mock => "mock",
+        };
         Some(lossfunction::runtime::backfill::BackfillCredentials {
-            environment: match settings.kis_environment {
-                lossfunction::config::KisEnvironment::Real => "real",
-                lossfunction::config::KisEnvironment::Mock => "mock",
-            }
-            .to_string(),
+            environment: environment.to_string(),
             app_key: settings.kis_app_key.expose().to_string(),
             app_secret: settings.kis_app_secret.expose().to_string(),
             account: settings.kis_account_number.clone(),
             base_url_override: None,
+            token_store_path: Some(lossfunction::kis::auth::token_store_path(
+                &settings.database_path,
+                environment,
+            )),
         })
     };
     // Simulation replay: real stored candles through the live pipeline with
@@ -364,9 +485,14 @@ async fn main() {
 
     let mut tasks = Vec::new();
     let mut ws_liveness: Option<Arc<lossfunction::kis::ws::WsLiveness>> = None;
+    let mut order_loop_handle: Option<Arc<tokio::sync::Mutex<RealtimeLoop>>> = None;
     let strategy_label = if simulation {
+        let Some(mock) = mock_handle.clone() else {
+            eprintln!("SIMULATION replay requires PAPER_BACKEND=memory (synthetic fills)");
+            std::process::exit(2);
+        };
         let sim = SimLoop::new(
-            Arc::clone(&broker),
+            mock,
             Arc::clone(&risk),
             demo_repository(&settings).await,
             source.clone(),
@@ -464,6 +590,7 @@ async fn main() {
             std::env::var("REALTIME_STRATEGY").unwrap_or_else(|_| "sma-cross".to_string());
         let realtime = RealtimeLoop::new(
             Arc::clone(&broker),
+            mock_handle.clone(),
             Arc::clone(&risk),
             demo_repository(&settings).await,
             repository.clone(),
@@ -471,9 +598,15 @@ async fn main() {
             &strategy_key,
             settings.history_window_bars,
             std::time::Duration::from_millis(500),
+            fill_poll_interval,
         )
         .await;
         let label = realtime.strategy_label();
+        // Shared with the HTTP layer so /control/order (hermes) submits
+        // through the same risk-gated loop — ticks and manual orders
+        // serialize on one mutex.
+        let realtime = Arc::new(tokio::sync::Mutex::new(realtime));
+        order_loop_handle = Some(Arc::clone(&realtime));
         tasks.push(tokio::spawn(async move {
             client.run().await;
         }));
@@ -487,8 +620,12 @@ async fn main() {
             );
         label
     } else if demo_enabled() || settings.quotes_source == lossfunction::config::QuotesSource::Demo {
+        let Some(mock) = mock_handle.clone() else {
+            eprintln!("DEMO_LOOP requires PAPER_BACKEND=memory (synthetic fills)");
+            std::process::exit(2);
+        };
         let demo = DemoLoop::new(
-            Arc::clone(&broker),
+            mock,
             Arc::clone(&risk),
             demo_repository(&settings).await,
             7,
@@ -504,7 +641,7 @@ async fn main() {
 
     let state: SharedState = Arc::new(AppState {
         trading_mode: settings.trading_mode.to_string(),
-        broker: "MockBroker".to_string(),
+        broker: broker_label.clone(),
         database_path: settings.database_path.clone(),
         risk: Arc::clone(&risk),
         repository: repository.clone(),
@@ -530,6 +667,7 @@ async fn main() {
             repository.clone()
         },
         ws: ws_liveness,
+        order_loop: order_loop_handle,
     });
 
     let app = lossfunction::runtime::server::router(Arc::clone(&state));
@@ -537,8 +675,8 @@ async fn main() {
         .await
         .expect("bind health port");
     println!(
-        "runtime starting: mode={} broker=MockBroker http=0.0.0.0:{port} (/, /healthz, controls)",
-        settings.trading_mode
+        "runtime starting: mode={} broker={} http=0.0.0.0:{port} (/, /healthz, controls)",
+        settings.trading_mode, broker_label
     );
     axum::serve(listener, app).await.expect("http server");
 }
@@ -577,8 +715,11 @@ async fn demo_run(mut demo: DemoLoop) {
 }
 
 async fn realtime_run(
-    mut realtime: RealtimeLoop,
-    quotes: tokio::sync::mpsc::UnboundedReceiver<lossfunction::types::Quote>,
+    realtime: Arc<tokio::sync::Mutex<RealtimeLoop>>,
+    mut quotes: tokio::sync::mpsc::UnboundedReceiver<lossfunction::types::Quote>,
 ) {
-    realtime.run(quotes).await;
+    while let Some(quote) = quotes.recv().await {
+        realtime.lock().await.on_quote(quote).await;
+    }
+    eprintln!("realtime loop: quote stream ended");
 }

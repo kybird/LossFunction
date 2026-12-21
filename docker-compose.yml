@@ -3,7 +3,15 @@ services:
     build:
       context: ./rust
       dockerfile: Dockerfile
+    # Explicit tag so a locally built (WSL) image and a remotely built one
+    # land on the same name — docker load + compose up meet here.
+    image: lossfunction-runtime:latest
     container_name: lossfunction
+    # Internal-only bridge where hermes (same VPS) reaches this app as
+    # http://lossfunction:8080 — created by deploy.ps1, external so a fresh
+    # checkout never implies ownership of a host resource.
+    networks:
+      - phoenix-internal
     environment:
       # SQLite file inside the mounted volume survives redeploys/restarts.
       DATABASE_PATH: /data/lossfunction.db
@@ -27,3 +35,7 @@ services:
 
 volumes:
   lossfunction-data:
+
+networks:
+  phoenix-internal:
+    external: true

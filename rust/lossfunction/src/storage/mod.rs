@@ -817,6 +817,61 @@ mod tests {
         assert_eq!(events[0].payload["activate"], serde_json::json!(true));
     }
 
+    /// Day and min1 bars for the same symbol coexist — the candles key is
+    /// (symbol, timeframe, ts), so adding minute bars never disturbs the
+    /// daily series (분봉 적재 무충돌).
+    #[tokio::test]
+    async fn day_and_min1_candles_coexist() {
+        let (_dir, repository) = repo().await;
+        repository.migrate().await.unwrap();
+
+        let symbol = Symbol::parse("005930").unwrap();
+        let day_ts = DateTime::parse_from_rfc3339("2026-12-18T06:30:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let minute_ts = DateTime::parse_from_rfc3339("2026-12-18T06:30:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let price = Decimal::from(79_000);
+        let day_bar = crate::marketdata::Bar {
+            symbol: symbol.clone(),
+            timeframe: crate::marketdata::Timeframe::Day,
+            timestamp: day_ts,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 1_000,
+        };
+        let minute_bar = crate::marketdata::Bar {
+            symbol: symbol.clone(),
+            timeframe: crate::marketdata::Timeframe::Min1,
+            timestamp: minute_ts,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 100,
+        };
+        repository.upsert_candles(&[day_bar]).await.unwrap();
+        // Same (symbol, ts), different timeframe — must land as a second row.
+        repository.upsert_candles(&[minute_bar]).await.unwrap();
+
+        let daily = repository
+            .daily_candles(&symbol, crate::marketdata::Timeframe::Day)
+            .await
+            .unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].volume, 1_000);
+        let minute = repository
+            .daily_candles(&symbol, crate::marketdata::Timeframe::Min1)
+            .await
+            .unwrap();
+        assert_eq!(minute.len(), 1);
+        assert_eq!(minute[0].volume, 100);
+        assert_eq!(repository.candle_count().await.unwrap(), 2);
+    }
+
     /// A corrupted stored timestamp surfaces as a storage error, never a
     /// panic — reads must not kill the process owning the database
     /// (was: parse_ts `.expect`).
