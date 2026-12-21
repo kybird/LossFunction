@@ -597,7 +597,12 @@ impl Repository {
         Ok(match types {
             Some(filter) if !filter.is_empty() => events
                 .into_iter()
-                .filter(|event| filter.iter().any(|t| t == &event.event_type))
+                .filter(|event| {
+                    // Prefix semantics: "signal." matches the whole family.
+                    filter.iter().any(|t| {
+                        t == &event.event_type || event.event_type.starts_with(&format!("{t}."))
+                    })
+                })
                 .collect(),
             _ => events,
         })
@@ -651,9 +656,11 @@ impl Repository {
     }
 
     /// Open orders as of the last shutdown — restore candidates.
-    pub async fn load_open_orders(&self) -> Result<Vec<(String, String, String)>, StorageError> {
+    pub async fn load_open_orders(
+        &self,
+    ) -> Result<Vec<(String, String, String, Option<String>)>, StorageError> {
         let rows = sqlx::query(
-            "SELECT client_order_id, broker_order_id, status FROM open_orders ORDER BY created_at",
+            "SELECT client_order_id, broker_order_id, status, created_at FROM open_orders ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -664,6 +671,7 @@ impl Repository {
                     row.try_get::<String, _>("client_order_id")?,
                     row.try_get::<String, _>("broker_order_id")?,
                     row.try_get::<String, _>("status")?,
+                    row.try_get::<Option<String>, _>("created_at")?,
                 ))
             })
             .collect::<Result<_, StorageError>>()?)

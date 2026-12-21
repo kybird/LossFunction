@@ -318,7 +318,7 @@ impl RealtimeLoop {
             println!("live restore: {replayed} own fill(s) replayed into the portfolio");
         }
         let open = self.repository.load_open_orders().await.unwrap_or_default();
-        for (client_id, broker_id, status) in open {
+        for (client_id, broker_id, status, _created_at) in open {
             let status = match status.as_str() {
                 "submitted" => OrderStatus::Submitted,
                 "partially_filled" => OrderStatus::PartiallyFilled,

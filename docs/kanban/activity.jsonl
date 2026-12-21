@@ -353,3 +353,6 @@
 {"ts":"2026-12-21T14:44:51.002Z","action":"created","title":"내부망 TLS — Caddy 사이드카"}
 {"ts":"2026-12-21T14:44:51.310Z","action":"claimed","title":"내부망 TLS — Caddy 사이드카","actor":"zcode"}
 {"ts":"2026-12-21T14:47:52.947Z","action":"done","title":"내부망 TLS — Caddy 사이드카"}
+{"ts":"2026-12-21T14:50:57.277Z","action":"created","title":"판단 이벤트 설계 — signal 방송 + 파생 조건 평가"}
+{"ts":"2026-12-21T14:50:57.595Z","action":"claimed","title":"판단 이벤트 설계 — signal 방송 + 파생 조건 평가","actor":"zcode"}
+{"ts":"2026-12-21T15:00:43.633Z","action":"done","title":"판단 이벤트 설계 — signal 방송 + 파생 조건 평가"}

@@ -25,6 +25,7 @@ pub mod backfill;
 pub mod backtest_runner;
 pub mod optimize_runner;
 pub mod realtime;
+pub mod signals;
 pub mod sim;
 pub mod strategy_codegen;
 

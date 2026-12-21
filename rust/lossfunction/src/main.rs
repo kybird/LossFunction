@@ -676,9 +676,50 @@ async fn main() {
         } else {
             repository.clone()
         },
-        ws: ws_liveness,
+        ws: ws_liveness.clone(),
         order_loop: order_loop_handle,
     });
+
+    // Judgment-event broadcasts: boot identity and armed state reach the
+    // watch immediately (a restart is itself a signal worth judging).
+    {
+        let _ = state
+            .repository
+            .record_event(
+                "signal.runtime_started",
+                "runtime",
+                &serde_json::json!({
+                    "mode": settings.trading_mode.to_string(),
+                    "broker": state.broker,
+                    "halted_at_boot": state.risk.kill_switch_active(),
+                }),
+            )
+            .await;
+    }
+
+    // Derived-signal evaluator: standing conditions (stalled orders, WS
+    // drops, silent sessions) become signal.* events — clocks live in code,
+    // judgment stays with the agent.
+    {
+        let repository = repository.clone();
+        let ws = ws_liveness.clone();
+        tokio::spawn(async move {
+            let mut signaled = std::collections::HashSet::new();
+            loop {
+                let _ = lossfunction::runtime::signals::evaluate(
+                    &repository,
+                    ws.as_ref(),
+                    &mut signaled,
+                    chrono::Utc::now(),
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    lossfunction::runtime::signals::EVALUATE_INTERVAL_SECS,
+                ))
+                .await;
+            }
+        });
+    }
 
     let app = lossfunction::runtime::server::router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))

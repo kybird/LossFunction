@@ -118,17 +118,24 @@ async fn api_watch(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let since = query.since;
     let timeout = query.timeout.unwrap_or(30).min(60);
-    let types: Option<Vec<String>> = query.types.map(|t| {
-        t.split(',')
+    // Default: judgment events only (owner design 2026-12-21) — signals,
+    // fills, and halt/resume. Lifecycle noise needs an explicit types=.
+    let types: Vec<String> = match query.types.as_deref() {
+        Some("") | None => ["signal.", "fill.recorded", "control.halt", "control.resume"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect(),
+        Some(explicit) => explicit
+            .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .collect()
-    });
+            .collect(),
+    };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
     loop {
         let events = state
             .repository
-            .audit_since(since, types.as_deref())
+            .audit_since(since, Some(&types))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if !events.is_empty() || tokio::time::Instant::now() >= deadline {
@@ -211,11 +218,11 @@ async fn api_help() -> Json<serde_json::Value> {
             },
             {
                 "method": "GET", "path": "/api/watch",
-                "description": "감사 로그 롱폴 watch — since 커서 이후 새 사건이 나올 때까지 최대 timeout초 대기 후 반환(타임아웃 시 빈 목록). 체결·주문상태·킬스위치·제어 시도에 즉시 반응하는 루프용.",
+                "description": "판단 이벤트 롱폴 watch — 기본값은 signal.*(파생 신호·런타임 부팅·WS 이상)·fill.recorded·halt/resume만 전달한다. 생명주기 소음(order.status_changed 등)은 types=로 명시할 때만. 시간 조건(주문 정체·틱 정지)은 서버가 평가해 signal.*로 승격하므로 너는 반응만 하면 된다.",
                 "params": {
-                    "since": "마지막으로 받은 event id (첫 호출은 /api/status 또는 0에서 시작해 last_id를 저장)",
+                    "since": "마지막으로 받은 event id (첫 호출은 0으로 시작해 last_id를 저장)",
                     "timeout": "대기 초 (기본 30, 상한 60)",
-                    "types": "선택 — 쉼표로 구분된 event_type 필터 (예: fill.recorded,order.status_changed)"
+                    "types": "선택 — 쉼표로 구분된 event_type 필터, 접두사 허용 (예: 'signal.' 는 신호 전체, 'order' 는 주문 계열 전부)"
                 },
                 "response": {"events": [{"id": 1, "event_type": "...", "subject": "...", "payload": {}, "occurred_at": "..."}], "last_id": 1, "timed_out": false}
             },
