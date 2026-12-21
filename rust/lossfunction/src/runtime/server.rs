@@ -67,6 +67,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/healthz", get(health))
         .route("/api/status", get(api_status))
         .route("/api/help", get(api_help))
+        .route("/api/watch", get(api_watch))
         .route("/control/kill-switch", post(control_kill_switch))
         .route("/control/order", post(control_order))
         .route("/control/cancel", post(control_cancel))
@@ -95,6 +96,56 @@ async fn health(State(state): State<SharedState>) -> Json<serde_json::Value> {
         "kill_reason": state.risk.kill_reason(),
         "uptime_seconds": state.started.elapsed().as_secs(),
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct WatchQuery {
+    /// Return events with id greater than this cursor.
+    since: i64,
+    /// Hold the connection up to this many seconds waiting for an event
+    /// (capped at 60, default 30). Timeout returns an empty list.
+    timeout: Option<u64>,
+    /// Optional comma-separated event_type filter (exact match).
+    types: Option<String>,
+}
+
+/// Long-poll watch over the audit log (the hermes "watch then react" loop):
+/// blocks until a new event lands after `since` or the timeout passes.
+async fn api_watch(
+    State(state): State<SharedState>,
+    axum::extract::Query(query): axum::extract::Query<WatchQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let since = query.since;
+    let timeout = query.timeout.unwrap_or(30).min(60);
+    let types: Option<Vec<String>> = query.types.map(|t| {
+        t.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        let events = state
+            .repository
+            .audit_since(since, types.as_deref())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !events.is_empty() || tokio::time::Instant::now() >= deadline {
+            let last_id = events.last().map(|e| e.id).unwrap_or(since);
+            return Ok(Json(serde_json::json!({
+                "events": events.iter().map(|e| serde_json::json!({
+                    "id": e.id,
+                    "event_type": e.event_type,
+                    "subject": e.subject,
+                    "payload": e.payload,
+                    "occurred_at": e.occurred_at.to_rfc3339(),
+                })).collect::<Vec<_>>(),
+                "last_id": last_id,
+                "timed_out": events.is_empty(),
+            })));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// Self-describing API for internal agents (hermes): what exists, how to
@@ -151,6 +202,16 @@ async fn api_help() -> Json<serde_json::Value> {
                 "method": "POST", "path": "/control/backfill",
                 "description": "일봉 백필 실행 (조회 전용).",
                 "body": {"years": 5}
+            },
+            {
+                "method": "GET", "path": "/api/watch",
+                "description": "감사 로그 롱폴 watch — since 커서 이후 새 사건이 나올 때까지 최대 timeout초 대기 후 반환(타임아웃 시 빈 목록). 체결·주문상태·킬스위치·제어 시도에 즉시 반응하는 루프용.",
+                "params": {
+                    "since": "마지막으로 받은 event id (첫 호출은 /api/status 또는 0에서 시작해 last_id를 저장)",
+                    "timeout": "대기 초 (기본 30, 상한 60)",
+                    "types": "선택 — 쉼표로 구분된 event_type 필터 (예: fill.recorded,order.status_changed)"
+                },
+                "response": {"events": [{"id": 1, "event_type": "...", "subject": "...", "payload": {}, "occurred_at": "..."}], "last_id": 1, "timed_out": false}
             },
             {
                 "method": "GET", "path": "/strategies",
@@ -1140,6 +1201,95 @@ mod tests {
         );
     }
 
+    /// /api/watch long-poll: blocks until an audit event lands after the
+    /// cursor (or the timeout), then returns it — the hermes watch loop.
+    #[tokio::test]
+    async fn watch_returns_event_once_landed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared: SharedState = Arc::new(state(tmp.path()).await);
+        let app = router(Arc::clone(&shared));
+        // Baseline event to establish a cursor.
+        shared
+            .repository
+            .record_event("probe.baseline", "test", &serde_json::json!({}))
+            .await
+            .unwrap();
+        let since = {
+            let rows = shared.repository.audit_since(0, None).await.unwrap();
+            rows.last().unwrap().id
+        };
+
+        // A late event while the watch is held must come back in the reply.
+        let late = Arc::clone(&shared);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            late.repository
+                .record_event(
+                    "fill.recorded",
+                    "005930",
+                    &serde_json::json!({"price": "74000"}),
+                )
+                .await
+                .unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let response = app
+            .oneshot(
+                Request::get(format!("/api/watch?since={since}&timeout=10"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        assert_eq!(
+            body["events"][0]["event_type"], "fill.recorded",
+            "got: {body}"
+        );
+        assert!(body["last_id"].as_i64().unwrap() > since);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
+    /// Timeout with no events: empty list, cursor unchanged.
+    #[tokio::test]
+    async fn watch_timeout_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared: SharedState = Arc::new(state(tmp.path()).await);
+        let app = router(Arc::clone(&shared));
+        shared
+            .repository
+            .record_event("probe.baseline", "test", &serde_json::json!({}))
+            .await
+            .unwrap();
+        let since = shared
+            .repository
+            .audit_since(0, None)
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .id;
+
+        let started = std::time::Instant::now();
+        let response = app
+            .oneshot(
+                Request::get(format!("/api/watch?since={since}&timeout=1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(response.into_body()).await).unwrap();
+        assert_eq!(body["events"].as_array().unwrap().len(), 0);
+        assert_eq!(body["last_id"].as_i64().unwrap(), since);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
+    /// /api/status — machine-readable snapshot for internal agents (hermes):
     /// /api/status — machine-readable snapshot for internal agents (hermes):
     /// mode, broker, kill switch, WS liveness (raw epoch ms, not humanized),
     /// positions, recent orders/fills, and job states.

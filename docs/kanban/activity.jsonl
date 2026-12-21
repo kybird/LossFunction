@@ -342,3 +342,7 @@
 {"ts":"2026-12-21T03:03:12.854Z","action":"claimed","title":"주문 취소 엔드포인트 — /control/cancel","actor":"zcode"}
 {"ts":"2026-12-21T03:13:12.192Z","action":"done","title":"주문 취소 엔드포인트 — /control/cancel"}
 {"ts":"2026-12-21T03:32:22.567Z","action":"created","title":"모의 도메인 크레드 분리"}
+{"ts":"2026-12-21T13:39:04.468Z","action":"created","title":"이벤트 watch 롱폴 — /api/watch"}
+{"ts":"2026-12-21T13:39:04.848Z","action":"claimed","title":"이벤트 watch 롱폴 — /api/watch","actor":"zcode"}
+{"ts":"2026-12-21T13:50:11.007Z","action":"done","title":"이벤트 watch 롱폴 — /api/watch"}
+{"ts":"2026-12-21T13:50:11.345Z","action":"created","title":"킬스위치 재시작 리셋 — live에서 기본 무장"}

@@ -568,6 +568,41 @@ impl Repository {
         Ok(())
     }
 
+    /// Audit events after cursor `since`, oldest first — the watch source.
+    /// `types` filters by event_type when non-empty (exact match).
+    pub async fn audit_since(
+        &self,
+        since: i64,
+        types: Option<&[String]>,
+    ) -> Result<Vec<AuditEvent>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, event_type, subject, payload, occurred_at FROM audit_log              WHERE id > ?1 ORDER BY id ASC LIMIT 200",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let events: Vec<AuditEvent> = rows
+            .iter()
+            .map(|row| {
+                Ok(AuditEvent {
+                    id: row.try_get("id")?,
+                    event_type: row.try_get("event_type")?,
+                    subject: row.try_get::<Option<String>, _>("subject")?,
+                    payload: serde_json::from_str(row.try_get::<&str, _>("payload")?)
+                        .unwrap_or(serde_json::Value::Null),
+                    occurred_at: parse_ts(row.try_get("occurred_at")?)?,
+                })
+            })
+            .collect::<Result<_, StorageError>>()?;
+        Ok(match types {
+            Some(filter) if !filter.is_empty() => events
+                .into_iter()
+                .filter(|event| filter.iter().any(|t| t == &event.event_type))
+                .collect(),
+            _ => events,
+        })
+    }
+
     pub async fn recent_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT id, event_type, subject, payload, occurred_at FROM audit_log \
@@ -647,6 +682,16 @@ pub struct StoredPosition {
 
 #[derive(Debug, Clone)]
 pub struct AuditRow {
+    pub event_type: String,
+    pub subject: Option<String>,
+    pub payload: serde_json::Value,
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// One audit row with its cursor id — the watch long-poll payload.
+#[derive(Debug, Clone)]
+pub struct AuditEvent {
+    pub id: i64,
     pub event_type: String,
     pub subject: Option<String>,
     pub payload: serde_json::Value,
