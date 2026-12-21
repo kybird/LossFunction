@@ -226,6 +226,43 @@ impl TradingRuntime {
         }
     }
 
+    /// Cancel one open order (hermes `/control/cancel`): the machine only
+    /// allows Submitted/PartiallyFilled → Cancelled, the broker cancels the
+    /// remainder, and the order leaves the open set. Terminal or unknown
+    /// orders refuse with an explicit reason.
+    pub async fn cancel_external(&mut self, client_order_id: &str) -> Result<OrderStatus, String> {
+        let Some(broker_order_id) = self.open_local.get(client_order_id).cloned() else {
+            return Err(format!("unknown or non-open order {client_order_id}"));
+        };
+        let status = self
+            .machine
+            .status(client_order_id)
+            .ok_or_else(|| format!("unknown order {client_order_id}"))?;
+        if !matches!(
+            status,
+            OrderStatus::Submitted | OrderStatus::PartiallyFilled
+        ) {
+            return Err(format!(
+                "order {client_order_id} is {status} — not cancellable"
+            ));
+        }
+        // The gateway owns submission; remainder-cancels go to the venue
+        // broker directly (the machine transition below is the guard).
+        self.broker
+            .cancel_order(&broker_order_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.machine
+            .transition(
+                client_order_id,
+                OrderStatus::Cancelled,
+                "manual cancel".to_string(),
+            )
+            .map_err(|error| error.to_string())?;
+        self.open_local.remove(client_order_id);
+        Ok(OrderStatus::Cancelled)
+    }
+
     /// Pull the broker-side execution state for one open local order.
     /// Terminal statuses apply discovered fills and clear the open set.
     pub async fn sync_execution(&mut self, client_order_id: &str) -> Option<OrderStatus> {

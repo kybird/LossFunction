@@ -69,6 +69,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/help", get(api_help))
         .route("/control/kill-switch", post(control_kill_switch))
         .route("/control/order", post(control_order))
+        .route("/control/cancel", post(control_cancel))
         .route("/control/backfill", post(control_backfill))
         .route("/strategies", get(strategies))
         .route("/symbol/{code}", get(symbol_page))
@@ -134,6 +135,12 @@ async fn api_help() -> Json<serde_json::Value> {
                     "daily_loss_limit_exceeded": "당일 손실 한도 도달"
                 },
                 "note": "거래 시간은 09:00-15:30 KST. 모든 시도(성공·거부)는 감사 로그에 control.order로 기록된다."
+            },
+            {
+                "method": "POST", "path": "/control/cancel",
+                "description": "미체결 주문 취소. 상태머신 게이트 — Submitted/PartiallyFilled만 취소 가능, 그 외(체결완료·이미취소·알 수 없음)는 명시 거부.",
+                "body": {"client_order_id": "취소할 주문 ID (/control/order 응답 또는 /api/status 의 orders)"},
+                "success": {"client_order_id": "rt-...", "status": "cancelled"}
             },
             {
                 "method": "POST", "path": "/control/kill-switch",
@@ -838,6 +845,51 @@ async fn control_order(
     match result {
         Ok(value) => Ok(Json(value)),
         Err(reason) => Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, &reason)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ManualCancelCommand {
+    client_order_id: String,
+}
+
+/// Hermes-initiated cancel of one open order. State-machine gated
+/// (Submitted/PartiallyFilled only); the attempt is audited either way.
+async fn control_cancel(
+    State(state): State<SharedState>,
+    Json(command): Json<ManualCancelCommand>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(loop_) = state.order_loop.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "no trading loop assembled" })),
+        ));
+    };
+    let result = loop_
+        .lock()
+        .await
+        .cancel_manual(&command.client_order_id, "hermes")
+        .await;
+    let _ = state
+        .repository
+        .record_event(
+            "control.cancel",
+            "hermes",
+            &serde_json::json!({
+                "client_order_id": command.client_order_id,
+                "outcome": match &result {
+                    Ok(value) => value.clone(),
+                    Err(reason) => serde_json::json!({ "rejected": reason }),
+                },
+            }),
+        )
+        .await;
+    match result {
+        Ok(value) => Ok(Json(value)),
+        Err(reason) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": reason })),
+        )),
     }
 }
 

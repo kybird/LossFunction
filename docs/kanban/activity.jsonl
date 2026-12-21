@@ -338,3 +338,6 @@
 {"ts":"2026-12-20T10:56:21.915Z","action":"created","title":"실전 런타임 배선 + 모드 전환 기능"}
 {"ts":"2026-12-20T10:56:22.925Z","action":"claimed","title":"실전 런타임 배선 + 모드 전환 기능","actor":"zcode"}
 {"ts":"2026-12-20T11:22:25.867Z","action":"done","title":"실전 런타임 배선 + 모드 전환 기능"}
+{"ts":"2026-12-21T03:03:12.570Z","action":"created","title":"주문 취소 엔드포인트 — /control/cancel"}
+{"ts":"2026-12-21T03:03:12.854Z","action":"claimed","title":"주문 취소 엔드포인트 — /control/cancel","actor":"zcode"}
+{"ts":"2026-12-21T03:13:12.192Z","action":"done","title":"주문 취소 엔드포인트 — /control/cancel"}

@@ -230,6 +230,35 @@ impl RealtimeLoop {
         Ok(())
     }
 
+    /// One externally-initiated cancel (hermes `/control/cancel`): runtime
+    /// gate (state machine), broker remainder-cancel, status persisted.
+    pub async fn cancel_manual(
+        &mut self,
+        client_order_id: &str,
+        actor: &str,
+    ) -> Result<serde_json::Value, String> {
+        let status = self.runtime.cancel_external(client_order_id).await?;
+        if let Err(error) = self
+            .repository
+            .update_order_status(client_order_id, status, None)
+            .await
+        {
+            eprintln!("manual cancel status persist failed: {error}");
+        }
+        let _ = self
+            .repository
+            .record_event(
+                "control.cancel",
+                actor,
+                &serde_json::json!({ "client_order_id": client_order_id }),
+            )
+            .await;
+        Ok(serde_json::json!({
+            "client_order_id": client_order_id,
+            "status": status.to_string(),
+        }))
+    }
+
     /// One externally-initiated order (hermes `/control/order`) through the
     /// runtime's risk+submit gates, then the same persistence the strategy
     /// cycle produces: order row (actor-tagged), status, fill, position.
@@ -655,5 +684,49 @@ mod tests {
 
         let error = realtime.submit_manual(intent, "hermes").await.unwrap_err();
         assert!(error.contains("position_quantity_exceeded"), "got: {error}");
+    }
+
+    // --- cancel_manual (hermes /control/cancel) ---
+
+    /// Cancel one open manual/strategy order through the same gates the
+    /// machine enforces (Submitted/PartiallyFilled only; terminal orders
+    /// refuse explicitly). Unknown ids refuse with a clear reason.
+    #[tokio::test]
+    async fn manual_cancel_closes_unfilled_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("x1.db")).await;
+        realtime.on_quote(tick(1, 1_100)).await;
+
+        // Deep-away limit: valid, accepted, never fills at this price.
+        let mut intent = buy_intent();
+        intent.limit_price = Some(rust_decimal::Decimal::from(500));
+        let result = realtime.submit_manual(intent, "hermes").await.unwrap();
+        let id = result["client_order_id"].as_str().unwrap().to_string();
+
+        let cancelled = realtime.cancel_manual(&id, "hermes").await.unwrap();
+        assert_eq!(cancelled["status"], serde_json::json!("cancelled"));
+
+        let orders = realtime.repository.recent_orders(10).await.unwrap();
+        let row = orders.iter().find(|o| o.client_order_id == id).unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert!(
+            realtime.runtime().open_local_orders().get(&id).is_none(),
+            "cancelled order leaves the open set"
+        );
+
+        // Cancelling again refuses explicitly (broker says not open).
+        let error = realtime.cancel_manual(&id, "hermes").await.unwrap_err();
+        assert!(!error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_cancel_unknown_id_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("x2.db")).await;
+        let error = realtime
+            .cancel_manual("rt-does-not-exist", "hermes")
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown"), "got: {error}");
     }
 }
