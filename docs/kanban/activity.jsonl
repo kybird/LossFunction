@@ -341,3 +341,4 @@
 {"ts":"2026-12-21T03:03:12.570Z","action":"created","title":"주문 취소 엔드포인트 — /control/cancel"}
 {"ts":"2026-12-21T03:03:12.854Z","action":"claimed","title":"주문 취소 엔드포인트 — /control/cancel","actor":"zcode"}
 {"ts":"2026-12-21T03:13:12.192Z","action":"done","title":"주문 취소 엔드포인트 — /control/cancel"}
+{"ts":"2026-12-21T03:32:22.567Z","action":"created","title":"모의 도메인 크레드 분리"}
