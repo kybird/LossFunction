@@ -68,7 +68,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/help", get(api_help))
         .route("/api/watch", get(api_watch))
-        .route("/control/kill-switch", post(control_kill_switch))
+        .route("/control/halt", post(control_halt))
+        .route("/control/resume", post(control_resume))
         .route("/control/order", post(control_order))
         .route("/control/cancel", post(control_cancel))
         .route("/control/backfill", post(control_backfill))
@@ -177,7 +178,7 @@ async fn api_help() -> Json<serde_json::Value> {
                 "example": {"symbol": "005930", "side": "buy", "quantity": 1, "limit_price": "74000"},
                 "success": {"client_order_id": "rt-...", "status": "submitted | filled | ..."},
                 "rejections": {
-                    "kill_switch": "킬스위치 활성 중 — /control/kill-switch로 해제 전까지 전 주문 거부",
+                    "kill_switch": "킬스위치 활성 중 — /control/resume로 해제 전까지 전 주문 거부",
                     "no_quote": "해당 종목의 최신 시세가 없음 (장외 시간 등)",
                     "stale_market_data": "시세가 너무 오래됨",
                     "order_notional_exceeded": "주문 금액이 한도 초과",
@@ -194,9 +195,14 @@ async fn api_help() -> Json<serde_json::Value> {
                 "success": {"client_order_id": "rt-...", "status": "cancelled"}
             },
             {
-                "method": "POST", "path": "/control/kill-switch",
-                "description": "긴급 정지(activate=true) / 해제(activate=false). 활성 중엔 전략·수동 주문 전부 거부.",
-                "body": {"activate": true, "reason": "사유 (선택)"}
+                "method": "POST", "path": "/control/halt",
+                "description": "거래 정지(킬스위치 작동). 활성 중엔 전략·수동 주문 전부 거부. 누구나 호출 가능.",
+                "body": {"reason": "사유 (선택)"}
+            },
+            {
+                "method": "POST", "path": "/control/resume",
+                "description": "거래 재개(킬스위치 해제). 바디 불필요.",
+                "body": null
             },
             {
                 "method": "POST", "path": "/control/backfill",
@@ -805,12 +811,6 @@ async fn control_generate_strategy(
     Ok(Json(result))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct KillSwitchCommand {
-    pub activate: bool,
-    pub reason: Option<String>,
-}
-
 #[derive(serde::Deserialize)]
 struct ManualOrderCommand {
     symbol: String,
@@ -954,39 +954,51 @@ async fn control_cancel(
     }
 }
 
-async fn control_kill_switch(
+/// Halt trading (kill switch ON) — anyone may call. Idempotent.
+async fn control_halt(
     State(state): State<SharedState>,
-    Json(command): Json<KillSwitchCommand>,
+    body: Option<Json<HaltCommand>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let reason: String = command
-        .reason
-        .unwrap_or_else(|| "manual (web)".to_string())
-        .chars()
-        .take(200)
-        .collect();
-    if command.activate {
-        state.risk.activate_kill_switch(reason.clone());
-    } else {
-        state.risk.deactivate_kill_switch();
-    }
+    let reason = body
+        .and_then(|Json(command)| command.reason)
+        .unwrap_or_else(|| "manual halt".to_string());
+    state.risk.activate_kill_switch(reason.clone());
     state
         .repository
         .record_event(
-            "control.kill_switch",
+            "control.halt",
             "operator",
-            &json!({
-                "activate": command.activate,
-                "reason": reason,
-                "source": "web",
-            }),
+            &json!({ "reason": reason, "source": "web" }),
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
         "ok": true,
-        "kill_switch": state.risk.kill_switch_active(),
+        "halted": true,
         "reason": state.risk.kill_reason(),
     })))
+}
+
+/// Resume trading (kill switch OFF). Idempotent.
+async fn control_resume(
+    State(state): State<SharedState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.risk.deactivate_kill_switch();
+    state
+        .repository
+        .record_event(
+            "control.resume",
+            "operator",
+            &json!({ "resumed": true, "source": "web" }),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "ok": true, "halted": false })))
+}
+
+#[derive(serde::Deserialize)]
+struct HaltCommand {
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1316,7 +1328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kill_switch_toggle_health_page_and_audit() {
+    async fn halt_resume_toggle_health_page_and_audit() {
         let tmp = tempfile::tempdir().unwrap();
         let app = router(Arc::new(state(tmp.path()).await));
 
@@ -1330,17 +1342,17 @@ mod tests {
             serde_json::from_str(&body_text(response.into_body()).await).unwrap();
         assert_eq!(health["kill_switch"], serde_json::json!(false));
 
-        // Activate.
-        let request = Request::post("/control/kill-switch")
+        // Halt: no polarity to get wrong.
+        let request = Request::post("/control/halt")
             .header("content-type", "application/json")
             .body(Body::from(
-                serde_json::json!({"activate": true, "reason": "integration test"}).to_string(),
+                serde_json::json!({"reason": "integration test"}).to_string(),
             ))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         let result: serde_json::Value =
             serde_json::from_str(&body_text(response.into_body()).await).unwrap();
-        assert_eq!(result["kill_switch"], serde_json::json!(true));
+        assert_eq!(result["halted"], serde_json::json!(true));
         assert_eq!(result["reason"], serde_json::json!("integration test"));
 
         // Health reflects it.
@@ -1364,25 +1376,29 @@ mod tests {
         assert!(page.contains("integration test"));
 
         // The action is audited.
-        let shared = state(tmp.path()).await; // same db file
-        let events = shared.repository.recent_audit(10).await.unwrap();
-        assert_eq!(events.last().unwrap().event_type, "control.kill_switch");
-        assert_eq!(
-            events.last().unwrap().payload["activate"],
-            serde_json::json!(true)
-        );
+        let shared_state = state(tmp.path()).await;
+        let events = shared_state
+            .repository
+            .recent_audit(50)
+            .await
+            .unwrap_or_default();
+        assert!(events.iter().any(|e| e.event_type == "control.halt"));
 
-        // Release.
-        let request = Request::post("/control/kill-switch")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::json!({"activate": false}).to_string(),
-            ))
+        // Resume — empty body, nothing to flip.
+        let request = Request::post("/control/resume")
+            .body(Body::empty())
             .unwrap();
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
         let result: serde_json::Value =
             serde_json::from_str(&body_text(response.into_body()).await).unwrap();
-        assert_eq!(result["kill_switch"], serde_json::json!(false));
+        assert_eq!(result["halted"], serde_json::json!(false));
+        let shared_state = state(tmp.path()).await;
+        let events = shared_state
+            .repository
+            .recent_audit(50)
+            .await
+            .unwrap_or_default();
+        assert!(events.iter().any(|e| e.event_type == "control.resume"));
     }
 
     #[tokio::test]
@@ -1854,6 +1870,6 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["path"] == "/control/kill-switch"));
+            .any(|e| e["path"] == "/control/halt"));
     }
 }
