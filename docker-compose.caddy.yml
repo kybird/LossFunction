@@ -1,0 +1,17 @@
+# Compose overlay for the internal TLS sidecar — applied by deploy.ps1:
+#   docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: lossfunction-tls
+    networks:
+      phoenix-internal:
+        aliases:
+          - lossfunction-tls
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    restart: unless-stopped
+
+volumes:
+  caddy-data:

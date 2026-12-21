@@ -68,10 +68,14 @@ if ($BuildMode -eq "wsl") {
     if ($LASTEXITCODE -ne 0) { throw "image upload failed" }
     & $scp -o BatchMode=yes (Join-Path $root "docker-compose.yml") "${HostName}:${App}-compose.yml"
     if ($LASTEXITCODE -ne 0) { throw "compose upload failed" }
+    & $scp -o BatchMode=yes (Join-Path $root "Caddyfile") "${HostName}:caddy-Caddyfile"
+    if ($LASTEXITCODE -ne 0) { throw "caddyfile upload failed" }
+    & $scp -o BatchMode=yes (Join-Path $root "docker-compose.caddy.yml") "${HostName}:caddy-compose.yml"
+    if ($LASTEXITCODE -ne 0) { throw "caddy compose upload failed" }
     Remove-Item $imageFile
 
     Write-Host "== [4/6] loading image on $HostName"
-    Invoke-Remote "mkdir -p $remote && mv ~/${App}-compose.yml $remote/docker-compose.yml && gunzip -c ~/${App}-image.tar.gz | docker load && rm ~/${App}-image.tar.gz"
+    Invoke-Remote "mkdir -p $remote && mv ~/${App}-compose.yml $remote/docker-compose.yml && mv ~/caddy-Caddyfile $remote/Caddyfile && mv ~/caddy-compose.yml $remote/docker-compose.caddy.yml && gunzip -c ~/${App}-image.tar.gz | docker load && rm ~/${App}-image.tar.gz"
 }
 else {
     Write-Host "== [1/6] packaging from $root (remote build mode)"
@@ -100,7 +104,9 @@ Write-Host "== [5/6] starting (SQLite volume preserved)"
 # Internal bridge for the hermes agent (same VPS) — create-if-missing and
 # best-effort attach; both are idempotent no-ops on repeat deploys.
 Invoke-Remote "docker network create phoenix-internal 2>/dev/null; docker network connect phoenix-internal hermes 2>/dev/null; true"
-Invoke-Remote "cd $remote && docker compose up -d"
+Invoke-Remote "cd $remote && docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d"
+# Trust Caddy's internal root inside hermes so https verifies cleanly.
+Invoke-Remote "docker exec lossfunction-tls cat /data/caddy/pki/authorities/local/root.crt 2>/dev/null | docker exec -i hermes sh -c 'mkdir -p /usr/local/share/ca-certificates && cat > /usr/local/share/ca-certificates/lossfunction-internal.crt && (update-ca-certificates 2>/dev/null || c_rehash /etc/ssl/certs 2>/dev/null || true)'; true"
 
 Write-Host "== [6/6] waiting for health endpoint"
 $healthy = $false

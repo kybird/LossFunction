@@ -1,0 +1,7 @@
+# Internal TLS terminator for the hermes -> lossfunction path.
+# Caddy's internal CA self-signs; the root is installed into hermes so
+# verification succeeds. No host exposure — phoenix-internal only.
+https://lossfunction-tls {
+	tls internal
+	reverse_proxy lossfunction:8080
+}
