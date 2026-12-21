@@ -1,9 +1,10 @@
 ---
 title: 킬스위치 재시작 리셋 — live에서 기본 무장
-status: todo
+status: superseded
 ordinal: 28000
 created: 2026-12-21
 milestone: 무소속
+superseded_by: ["재시작 상태 보존(live) — 포트폴리오·미체결·킬스위치"]
 ---
 
 ## Goal

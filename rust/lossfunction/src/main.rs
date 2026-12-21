@@ -441,6 +441,13 @@ async fn main() {
         risk_limits.stale_quote_max_age = chrono::TimeDelta::weeks(520);
     }
     let risk = Arc::new(RiskManager::new(risk_limits));
+    // Live restarts ARMED by default (2026-12-21: a redeploy silently
+    // reset the in-memory switch and re-enabled real trading). The owner
+    // releases to trade — paper keeps the fresh unarmed start.
+    if settings.trading_mode == lossfunction::config::TradingMode::Live {
+        risk.activate_kill_switch("live restart: armed by default — owner releases to trade");
+        println!("live mode: kill switch ARMED at boot (owner releases to trade)");
+    }
     let repository = Repository::open(&settings.database_path)
         .await
         .expect("open sqlite database");
@@ -602,6 +609,9 @@ async fn main() {
         )
         .await;
         let label = realtime.strategy_label();
+        let is_live = settings.trading_mode == lossfunction::config::TradingMode::Live;
+        let mut realtime = realtime;
+        realtime.restore_persistent_state(is_live).await;
         // Shared with the HTTP layer so /control/order (hermes) submits
         // through the same risk-gated loop — ticks and manual orders
         // serialize on one mutex.

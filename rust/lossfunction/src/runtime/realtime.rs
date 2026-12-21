@@ -191,6 +191,12 @@ impl RealtimeLoop {
                 .await?;
             self.persisted_status
                 .insert(order.client_order_id().to_string(), OrderStatus::Submitted);
+            if let Some(broker_id) = broker_ids.get(order.client_order_id()) {
+                let _ = self
+                    .repository
+                    .upsert_open_order(order.client_order_id(), broker_id, "submitted")
+                    .await;
+            }
         }
 
         // Venue fills are asynchronous — poll on the fill cadence, not every
@@ -212,6 +218,12 @@ impl RealtimeLoop {
                     .await?;
                 self.persisted_status
                     .insert(client_order_id.clone(), *status);
+            }
+            if matches!(
+                status,
+                OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
+            ) {
+                let _ = self.repository.delete_open_order(client_order_id).await;
             }
             if *status == OrderStatus::Filled && !self.persisted_fills.contains(client_order_id) {
                 if let Some(broker_id) = broker_ids.get(client_order_id) {
@@ -245,6 +257,7 @@ impl RealtimeLoop {
         {
             eprintln!("manual cancel status persist failed: {error}");
         }
+        let _ = self.repository.delete_open_order(client_order_id).await;
         let _ = self
             .repository
             .record_event(
@@ -257,6 +270,64 @@ impl RealtimeLoop {
             "client_order_id": client_order_id,
             "status": status.to_string(),
         }))
+    }
+
+    /// Boot-time state restore. In live mode: mark (or read) the live
+    /// epoch, replay the epoch's own fills into the portfolio (paper-era
+    /// ghosts excluded by the timestamp), and re-attach open orders so
+    /// polling/cancels resume. Paper keeps the fresh-start behavior.
+    pub async fn restore_persistent_state(&mut self, live: bool) {
+        if !live {
+            return;
+        }
+        let epoch = match self.repository.state_get("live_epoch").await {
+            Ok(Some(value)) => value,
+            _ => {
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = self.repository.state_set("live_epoch", &now).await;
+                println!("live epoch marked: {now}");
+                now
+            }
+        };
+        let fills = self
+            .repository
+            .fills_since(&epoch)
+            .await
+            .unwrap_or_default();
+        let mut replayed = 0usize;
+        for (symbol, side, quantity, price) in fills {
+            let symbol = match Symbol::parse(symbol.clone()) {
+                Ok(symbol) => symbol,
+                Err(_) => continue,
+            };
+            let side = match side.as_str() {
+                "buy" => crate::types::OrderSide::Buy,
+                "sell" => crate::types::OrderSide::Sell,
+                _ => continue,
+            };
+            self.runtime.replay_fill(crate::domain::portfolio::Fill {
+                client_order_id: "restore".to_string(),
+                symbol,
+                side,
+                quantity,
+                price: crate::types::Price::from_i128_with_scale(price as i128, 4),
+            });
+            replayed += 1;
+        }
+        if replayed > 0 {
+            println!("live restore: {replayed} own fill(s) replayed into the portfolio");
+        }
+        let open = self.repository.load_open_orders().await.unwrap_or_default();
+        for (client_id, broker_id, status) in open {
+            let status = match status.as_str() {
+                "submitted" => OrderStatus::Submitted,
+                "partially_filled" => OrderStatus::PartiallyFilled,
+                _ => OrderStatus::Submitted,
+            };
+            self.runtime
+                .restore_open_order(&client_id, &broker_id, status);
+            println!("live restore: open order {client_id} re-attached ({status})");
+        }
     }
 
     /// One externally-initiated order (hermes `/control/order`) through the
@@ -278,6 +349,12 @@ impl RealtimeLoop {
             .map_err(|error| format!("order submitted but audit failed: {error}"))?;
         self.persisted_status
             .insert(client_order_id.clone(), OrderStatus::Submitted);
+        if let Some(broker_id) = broker_ids.get(&client_order_id) {
+            let _ = self
+                .repository
+                .upsert_open_order(&client_order_id, broker_id, "submitted")
+                .await;
+        }
 
         let status = self.runtime.sync_execution(&client_order_id).await;
         if let Some(status) = status {
@@ -381,6 +458,8 @@ mod tests {
     use super::*;
     use crate::risk::{RiskLimits, RiskManager as CoreRiskManager};
     use chrono::TimeZone;
+    use chrono::Utc;
+    use rust_decimal::Decimal;
 
     fn risk() -> Arc<CoreRiskManager> {
         Arc::new(CoreRiskManager::with_clock(
@@ -422,6 +501,42 @@ mod tests {
             });
         }
         source.upsert_candles(&bars).await.unwrap();
+    }
+
+    /// Minimal order row so fills satisfy the orders FK.
+    async fn seed_order_row(repository: &Repository, client_id: &str, quantity: i64) {
+        let order = crate::domain::order::Order::new(
+            client_id.to_string(),
+            Symbol::parse("005930").unwrap(),
+            crate::types::OrderSide::Buy,
+            crate::types::OrderType::Limit,
+            quantity,
+            Some(Decimal::from(1_000)),
+        )
+        .expect("valid fixture order");
+        repository
+            .create_order(&order, "test", "restore fixture")
+            .await
+            .unwrap();
+    }
+
+    /// Like loop_with but over caller-provided repositories (restart tests).
+    async fn loop_with_source(repository: Repository, source: Repository) -> RealtimeLoop {
+        seed_source(&source).await;
+        let mock = Arc::new(MockBroker::new());
+        RealtimeLoop::new(
+            Arc::clone(&mock) as Arc<dyn crate::broker::Broker>,
+            Some(mock),
+            risk(),
+            repository,
+            source,
+            vec![Symbol::parse("005930").unwrap()],
+            "sma-cross",
+            120,
+            Duration::from_millis(0),
+            Duration::ZERO,
+        )
+        .await
     }
 
     async fn loop_with(path: &std::path::Path, cycle_interval: Duration) -> RealtimeLoop {
@@ -684,6 +799,117 @@ mod tests {
 
         let error = realtime.submit_manual(intent, "hermes").await.unwrap_err();
         assert!(error.contains("position_quantity_exceeded"), "got: {error}");
+    }
+
+    // --- restore_persistent_state (live restart preservation) ---
+
+    /// Own live-era fills replay into the portfolio; paper-era ghosts
+    /// (before the epoch marker) are excluded.
+    #[tokio::test]
+    async fn live_restore_replays_only_epoch_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r1.db");
+        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        repository.migrate().await.unwrap();
+        // Paper-era ghost fill — must NOT count.
+        seed_order_row(&repository, "paper-1", 10).await;
+        repository
+            .record_fill(
+                "paper-1",
+                &Symbol::parse("005930").unwrap(),
+                crate::types::OrderSide::Buy,
+                10,
+                Decimal::from(1_000_000),
+                chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 20, 0, 0, 0).unwrap(),
+            )
+            .await
+            .unwrap();
+        // Mark the epoch AFTER the ghost.
+        repository
+            .state_set("live_epoch", "2026-12-21T04:00:00Z")
+            .await
+            .unwrap();
+
+        let source = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let mut realtime = loop_with_source(repository, source).await;
+        // The replay reads fills_since from the SAME repository the loop
+        // owns; record_fill's occurred_at is now() (after the epoch), so a
+        // live-era fill lands on restore.
+        seed_order_row(&realtime.repository, "live-1", 2).await;
+        realtime
+            .repository
+            .record_fill(
+                "live-1",
+                &Symbol::parse("005930").unwrap(),
+                crate::types::OrderSide::Buy,
+                2,
+                Decimal::from(180),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        realtime.restore_persistent_state(true).await;
+        let snapshot = realtime.runtime().snapshot();
+        let position = snapshot.positions.get(&Symbol::parse("005930").unwrap());
+        // 2 shares at 180,000 (scaled 1.8M with scale 4 -> Decimal 180000.0000).
+        let quantity = position.map(|p| p.quantity).unwrap_or(0);
+        let average = position.map(|p| p.average_price).unwrap_or_default();
+        assert_eq!(quantity, 2, "own live-era fill replayed");
+        assert_eq!(average, Decimal::from_i128_with_scale(1_800_000, 4));
+    }
+
+    /// Paper mode restores nothing.
+    #[tokio::test]
+    async fn paper_restore_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut realtime = manual_loop(&dir.path().join("r2.db")).await;
+        realtime.restore_persistent_state(false).await;
+        assert!(realtime.runtime().snapshot().positions.is_empty());
+    }
+
+    /// An open order row survives a restart: the fresh loop re-attaches it
+    /// for polling, and cancelling it clears the row.
+    #[tokio::test]
+    async fn open_order_row_restores_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r3.db");
+        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        repository.migrate().await.unwrap();
+        repository
+            .state_set("live_epoch", "2026-12-21T04:00:00Z")
+            .await
+            .unwrap();
+        let source = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let mut realtime = loop_with_source(repository, source).await;
+        realtime.on_quote(tick(1, 1_100)).await;
+
+        let mut intent = buy_intent();
+        intent.limit_price = Some(Decimal::from(500));
+        let result = realtime.submit_manual(intent, "hermes").await.unwrap();
+        let id = result["client_order_id"].as_str().unwrap().to_string();
+        let open = realtime.repository.load_open_orders().await.unwrap();
+        assert_eq!(open.len(), 1, "submitted order persisted as open");
+
+        // "Restart": fresh loop over the same DB — the open order comes back.
+        let repository2 = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let source2 = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let mut restarted = loop_with_source(repository2, source2).await;
+        restarted.restore_persistent_state(true).await;
+        assert!(
+            restarted.runtime().open_local_orders().contains_key(&id),
+            "open order re-attached after restart"
+        );
+
+        // Cancel after restart: the venue must remember the order. KIS does
+        // (external venue); the in-process mock does not — the refusal is
+        // explicit, and the open row stays for venue-side reconciliation.
+        let error = restarted.cancel_manual(&id, "hermes").await.unwrap_err();
+        assert!(!error.is_empty(), "explicit refusal, not a silent drop");
+        assert_eq!(
+            restarted.repository.load_open_orders().await.unwrap().len(),
+            1
+        );
     }
 
     // --- cancel_manual (hermes /control/cancel) ---

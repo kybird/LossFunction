@@ -603,6 +603,97 @@ impl Repository {
         })
     }
 
+    /// Key-value runtime state (e.g. the live epoch marker).
+    pub async fn state_get(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let row = sqlx::query("SELECT value FROM runtime_state WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.try_get::<String, _>("value")).transpose()?)
+    }
+
+    pub async fn state_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO runtime_state (key, value) VALUES (?1, ?2)              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persist one open order so a restart can resume polling/cancelling.
+    pub async fn upsert_open_order(
+        &self,
+        client_order_id: &str,
+        broker_order_id: &str,
+        status: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO open_orders (client_order_id, broker_order_id, status, created_at)              VALUES (?1, ?2, ?3, ?4)              ON CONFLICT (client_order_id) DO UPDATE SET              broker_order_id = excluded.broker_order_id, status = excluded.status",
+        )
+        .bind(client_order_id)
+        .bind(broker_order_id)
+        .bind(status)
+        .bind(now_iso())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_open_order(&self, client_order_id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM open_orders WHERE client_order_id = ?1")
+            .bind(client_order_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Open orders as of the last shutdown — restore candidates.
+    pub async fn load_open_orders(&self) -> Result<Vec<(String, String, String)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT client_order_id, broker_order_id, status FROM open_orders ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("client_order_id")?,
+                    row.try_get::<String, _>("broker_order_id")?,
+                    row.try_get::<String, _>("status")?,
+                ))
+            })
+            .collect::<Result<_, StorageError>>()?)
+    }
+
+    /// Fills strictly after `since` (ISO text compare) — live-era replay
+    /// source for portfolio restore.
+    pub async fn fills_since(
+        &self,
+        since: &str,
+    ) -> Result<Vec<(String, String, i64, i64)>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT symbol, side, quantity, price FROM fills              WHERE executed_at > ?1 ORDER BY executed_at ASC",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("symbol")?,
+                    row.try_get::<String, _>("side")?,
+                    row.try_get::<i64, _>("quantity")?,
+                    row.try_get::<i64, _>("price")?,
+                ))
+            })
+            .collect::<Result<_, StorageError>>()?)
+    }
+
     pub async fn recent_audit(&self, limit: i64) -> Result<Vec<AuditRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT id, event_type, subject, payload, occurred_at FROM audit_log \
@@ -737,7 +828,7 @@ mod tests {
             .fetch_one(&repository.pool)
             .await
             .unwrap();
-        assert_eq!(version, 5); // latest registered migration
+        assert_eq!(version, 6); // latest registered migration
 
         let tables: Vec<(String,)> = sqlx::query_as(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -754,6 +845,8 @@ mod tests {
             "positions",
             "audit_log",
             "schema_migrations",
+            "runtime_state",
+            "open_orders",
         ] {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }

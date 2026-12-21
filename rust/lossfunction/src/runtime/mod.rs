@@ -200,6 +200,28 @@ impl TradingRuntime {
         )
     }
 
+    /// Restore one open order from persistence: register the machine entry
+    /// at its last known status and re-attach the broker id so polling and
+    /// cancels resume after a restart.
+    pub fn restore_open_order(
+        &mut self,
+        client_order_id: &str,
+        broker_order_id: &str,
+        status: crate::domain::order::OrderStatus,
+    ) {
+        let _ = self.machine.register(client_order_id, status);
+        self.open_local
+            .insert(client_order_id.to_string(), broker_order_id.to_string());
+    }
+
+    /// Replay one historical fill into the portfolio (boot restore —
+    /// live-era fills only, decided by the caller).
+    pub fn replay_fill(&mut self, fill: Fill) {
+        if let Ok(next) = self.portfolio.apply_fill(fill) {
+            self.portfolio = next;
+        }
+    }
+
     /// The shared risk manager (kill switch lives here).
     pub fn risk(&self) -> &Arc<RiskManager> {
         &self.risk

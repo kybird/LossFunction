@@ -102,12 +102,29 @@ const MIGRATION_5: &str = r#"
 ALTER TABLE orders ADD COLUMN rationale TEXT NOT NULL DEFAULT '';
 "#;
 
+/// Restart state preservation (2026-12-21): the runtime's own memory —
+/// live epoch marker, open-order tracking for polling/cancel resumption.
+const MIGRATION_6: &str = r#"
+CREATE TABLE runtime_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE open_orders (
+    client_order_id TEXT PRIMARY KEY,
+    broker_order_id TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+"#;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_1),
     (2, MIGRATION_2),
     (3, MIGRATION_3),
     (4, MIGRATION_4),
     (5, MIGRATION_5),
+    (6, MIGRATION_6),
 ];
 
 /// Apply pending migrations; returns versions applied this run.
