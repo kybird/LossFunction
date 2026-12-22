@@ -373,6 +373,7 @@ mod tests {
             positions,
             as_of: "t".into(),
             history,
+            history_as_of: HashMap::new(),
         }
     }
 

@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use crate::types::{Price, Symbol};
@@ -17,6 +18,11 @@ use crate::types::{Price, Symbol};
 pub struct HistoryWindow {
     capacity: usize,
     inner: HashMap<Symbol, VecDeque<Price>>,
+    /// Wall-clock of the newest completed bar per symbol — the data-age
+    /// contract. A strategy deciding on this window must be able to learn
+    /// how old its inputs are (2026-12-22: month-stale bands sold five real
+    /// positions nobody intended to sell).
+    last_bar_at: HashMap<Symbol, DateTime<Utc>>,
 }
 
 impl HistoryWindow {
@@ -25,6 +31,7 @@ impl HistoryWindow {
         Self {
             capacity,
             inner: HashMap::new(),
+            last_bar_at: HashMap::new(),
         }
     }
 
@@ -32,13 +39,25 @@ impl HistoryWindow {
         self.capacity
     }
 
-    /// Record one completed bar close; keeps the newest `capacity` values.
-    pub fn push(&mut self, symbol: &Symbol, close: Price) {
+    /// Record one completed bar close, stamped with the wall clock that
+    /// produced it; keeps the newest `capacity` values.
+    pub fn push_at(&mut self, symbol: &Symbol, close: Price, at: DateTime<Utc>) {
         let queue = self.inner.entry(symbol.clone()).or_default();
         queue.push_back(close);
         while queue.len() > self.capacity {
             queue.pop_front();
         }
+        let stamped = self.last_bar_at.entry(symbol.clone()).or_insert(at);
+        if *stamped < at {
+            *stamped = at;
+        }
+    }
+
+    /// Record one completed bar close stamped "now" (live aggregation — the
+    /// bar completed at the current tick).
+    pub fn push(&mut self, symbol: &Symbol, close: Price) {
+        let at = Utc::now();
+        self.push_at(symbol, close, at);
     }
 
     /// Copy the window (oldest first) for snapshot assembly.
@@ -47,6 +66,12 @@ impl HistoryWindow {
             .iter()
             .map(|(symbol, queue)| (symbol.clone(), queue.iter().copied().collect()))
             .collect()
+    }
+
+    /// Newest completed-bar wall clock per symbol — snapshot assembly and
+    /// freshness gates read this.
+    pub fn last_bar_at(&self, symbol: &Symbol) -> Option<DateTime<Utc>> {
+        self.last_bar_at.get(symbol).copied()
     }
 
     pub fn len(&self, symbol: &Symbol) -> usize {

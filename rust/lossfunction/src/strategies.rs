@@ -306,6 +306,7 @@ mod tests {
             quotes,
             positions,
             as_of: "t".into(),
+            history_as_of: HashMap::new(),
             history,
         }
     }

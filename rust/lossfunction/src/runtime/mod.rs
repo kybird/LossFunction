@@ -111,10 +111,23 @@ impl TradingRuntime {
     /// snapshots only ever see completed bars.
     pub fn on_quote(&mut self, quote: Quote) -> MarketSnapshot {
         if let Some(bar) = self.aggregator.push(&quote) {
-            self.history.push(&bar.symbol, bar.close);
+            self.history.push_at(&bar.symbol, bar.close, bar.timestamp);
         }
         self.quotes.insert(quote.symbol.clone(), quote);
         self.snapshot()
+    }
+
+    /// Seed the lookback window with a historical daily close stamped with
+    /// the bar's wall clock, so the decision gates can see the data's age
+    /// (2026-12-22: month-stale seeded bands fired real sells nobody
+    /// intended — age must be first-class, not invisible).
+    pub fn seed_daily_close_at(
+        &mut self,
+        symbol: &crate::types::Symbol,
+        close: rust_decimal::Decimal,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.history.push_at(symbol, close, at);
     }
 
     /// Seed the lookback window with a historical daily close (backfilled
@@ -130,6 +143,15 @@ impl TradingRuntime {
     }
 
     pub fn snapshot(&self) -> MarketSnapshot {
+        let history = self.history.snapshot();
+        let history_as_of = history
+            .keys()
+            .filter_map(|symbol| {
+                self.history
+                    .last_bar_at(symbol)
+                    .map(|at| (symbol.clone(), at))
+            })
+            .collect();
         MarketSnapshot {
             quotes: self.quotes.clone(),
             positions: self
@@ -138,8 +160,18 @@ impl TradingRuntime {
                 .map(|position| (position.symbol.clone(), position.clone()))
                 .collect(),
             as_of: format!("{}-session", self.order_prefix),
-            history: self.history.snapshot(),
+            history,
+            history_as_of,
         }
+    }
+
+    /// Wall clock of the newest completed bar for one symbol — the data-age
+    /// input for decision gates. None = no history at all.
+    pub fn history_last_bar_at(
+        &self,
+        symbol: &crate::types::Symbol,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.history.last_bar_at(symbol)
     }
 
     /// One strategy -> risk -> submit pass; returns submitted orders paired
@@ -148,7 +180,36 @@ impl TradingRuntime {
     pub async fn run_decision_cycle(&mut self) -> Vec<(Order, String)> {
         let snapshot = self.snapshot();
         let decision = self.decisions.decide(&snapshot);
-        let rationale = decision.rationale.clone();
+        // The rationale must carry WHAT the decision stood on: the feature
+        // digest and — above all — the date the data ends at. A decision
+        // without its data date cannot be audited (2026-12-22 forensic gap:
+        // five live sells carried only "donchian-breakout signals").
+        let data_as_of = snapshot
+            .history_as_of
+            .values()
+            .max()
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| "no history".to_string());
+        let feature_digest: Vec<String> = decision
+            .features
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        let mut feature_line = feature_digest.join(", ");
+        if feature_line.len() > 480 {
+            feature_line.truncate(480);
+            feature_line.push('…');
+        }
+        let rationale = format!(
+            "{} — data as of {}{}",
+            decision.rationale,
+            data_as_of,
+            if feature_line.is_empty() {
+                String::new()
+            } else {
+                format!("; {feature_line}")
+            }
+        );
         let mut submitted = Vec::new();
         for intent in &decision.intents {
             // A malformed strategy intent is rejected like a risk rejection —
@@ -441,6 +502,7 @@ mod tests {
                 max_gross_exposure: Decimal::from(30_000_000),
                 daily_loss_limit: Decimal::from(500_000),
                 stale_quote_max_age: TimeDelta::seconds(60),
+                stale_history_max_age: chrono::TimeDelta::days(5),
             },
             chrono::Utc::now,
         ))

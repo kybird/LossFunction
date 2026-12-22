@@ -193,6 +193,7 @@ async fn api_help() -> Json<serde_json::Value> {
                     "kill_switch": "킬스위치 활성 중 — /control/resume로 해제 전까지 전 주문 거부",
                     "no_quote": "해당 종목의 최신 시세가 없음 (장외 시간 등)",
                     "stale_market_data": "시세가 너무 오래됨",
+                    "sell_exceeds_owned": "매도 수량이 이 런타임이 소유한 장부 수량 초과 — 계좌에 있어도 오너 수동 보유는 매도 불가",
                     "order_notional_exceeded": "주문 금액이 한도 초과",
                     "position_quantity_exceeded": "보유 수량 한도 초과",
                     "gross_exposure_exceeded": "총 익스포저 한도 초과",
@@ -1099,6 +1100,7 @@ mod tests {
                 max_gross_exposure: rust_decimal::Decimal::from(10_000_000),
                 daily_loss_limit: rust_decimal::Decimal::from(100_000),
                 stale_quote_max_age: chrono::TimeDelta::seconds(30),
+                stale_history_max_age: chrono::TimeDelta::days(5),
             })),
             repository: repository.clone(),
             started: Instant::now(),
@@ -1160,6 +1162,7 @@ mod tests {
                 max_gross_exposure: rust_decimal::Decimal::from(30_000_000),
                 daily_loss_limit: rust_decimal::Decimal::from(500_000),
                 stale_quote_max_age: chrono::TimeDelta::weeks(100),
+                stale_history_max_age: chrono::TimeDelta::days(5),
             },
             chrono::Utc::now,
         ));

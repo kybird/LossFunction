@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::kis::auth::{kis_base_url, KisAuth};
 use crate::kis::chart::KisChartSource;
@@ -69,6 +69,20 @@ pub async fn run_backfill(
     watchlist: &[Symbol],
     years: i64,
 ) -> Result<String, String> {
+    let to = Utc::now();
+    let from = to - chrono::Duration::days(365 * years);
+    run_backfill_between(credentials, repository, watchlist, from, to).await
+}
+
+/// Backfill a specific window — the boot self-heal path (only the missing
+/// days, not a full re-run).
+pub async fn run_backfill_between(
+    credentials: &BackfillCredentials,
+    repository: &Repository,
+    watchlist: &[Symbol],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<String, String> {
     let base_url = credentials
         .base_url_override
         .clone()
@@ -94,8 +108,6 @@ pub async fn run_backfill(
     .map_err(|error| format!("KIS 클라이언트 구성 실패: {error}"))?;
     let source = KisChartSource::new(rest);
 
-    let to = Utc::now();
-    let from = to - chrono::Duration::days(365 * years);
     let outcomes = backfill_daily(&source, repository, watchlist, from, to).await;
     let total: u64 = outcomes
         .iter()

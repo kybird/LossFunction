@@ -77,6 +77,10 @@ pub struct RiskSettings {
     pub gross_exposure: i64,
     pub daily_loss_limit: i64,
     pub stale_quote_seconds: u64,
+    /// Max age of the newest completed daily bar before strategy decisions
+    /// are refused (default 5 calendar days — a long weekend plus a holiday
+    /// must not trip it; a stale backfill must).
+    pub stale_history_seconds: u64,
 }
 
 impl Default for RiskSettings {
@@ -87,6 +91,7 @@ impl Default for RiskSettings {
             gross_exposure: 20_000_000,
             daily_loss_limit: 500_000,
             stale_quote_seconds: 30,
+            stale_history_seconds: 5 * 24 * 3600,
         }
     }
 }
@@ -266,6 +271,10 @@ impl Settings {
         settings.risk.stale_quote_seconds = read_number(
             "RISK_STALE_QUOTE_SECONDS",
             settings.risk.stale_quote_seconds,
+        )?;
+        settings.risk.stale_history_seconds = read_number(
+            "RISK_STALE_HISTORY_SECONDS",
+            settings.risk.stale_history_seconds,
         )?;
 
         settings.validate()?;

@@ -240,6 +240,7 @@ mod tests {
                 max_gross_exposure: Decimal::from(30_000_000),
                 daily_loss_limit: Decimal::from(500_000),
                 stale_quote_max_age: TimeDelta::seconds(60),
+                stale_history_max_age: chrono::TimeDelta::days(5),
             },
             Utc::now,
         ))

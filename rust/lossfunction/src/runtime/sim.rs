@@ -218,7 +218,8 @@ mod tests {
                 max_position_quantity: 50,
                 max_gross_exposure: rust_decimal::Decimal::from(30_000_000),
                 daily_loss_limit: rust_decimal::Decimal::from(500_000),
-                stale_quote_max_age: chrono::TimeDelta::weeks(100), // replayed stamps are old
+                stale_quote_max_age: chrono::TimeDelta::weeks(100),
+                stale_history_max_age: chrono::TimeDelta::days(5), // replayed stamps are old
             },
             chrono::Utc::now,
         ))

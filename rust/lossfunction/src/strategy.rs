@@ -21,6 +21,10 @@ pub struct MarketSnapshot {
     /// Completed past-bar closes per symbol (oldest first) — the only past
     /// data strategies may see; look-ahead is impossible by construction.
     pub history: HashMap<Symbol, Vec<Price>>,
+    /// Wall clock of the newest completed bar per symbol — the AGE of the
+    /// data this decision stands on. Missing entry = no data at all; the
+    /// decision gates upstream treat that as stale, never as zero.
+    pub history_as_of: HashMap<Symbol, chrono::DateTime<chrono::Utc>>,
 }
 
 /// A desired trade, before risk checks and id assignment.
@@ -220,6 +224,7 @@ mod tests {
             positions: HashMap::new(),
             as_of: "session-1".to_string(),
             history: HashMap::new(),
+            history_as_of: HashMap::new(),
         }
     }
 

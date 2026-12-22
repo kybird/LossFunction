@@ -598,6 +598,59 @@ async fn main() {
         }
         let strategy_key =
             std::env::var("REALTIME_STRATEGY").unwrap_or_else(|_| "sma-cross".to_string());
+        // Boot self-heal (2026-12-22 incident): data freshness is a boot
+        // invariant, not a manual chore. When the stored daily bars are
+        // older than the decision gate allows, backfill just the missing
+        // window before seeding — batch drift can never silently mute (or
+        // worse, arm) the strategy on old data. Failure is loud and the
+        // stale-history gate keeps decisions off.
+        {
+            let stale_after = chrono::TimeDelta::seconds(settings.risk.stale_history_seconds as i64);
+            let newest = repository
+                .latest_candle_dates()
+                .await
+                .ok()
+                .and_then(|dates| dates.iter().map(|(_, ts)| ts.clone()).max())
+                .and_then(|ts| {
+                    chrono::DateTime::parse_from_rfc3339(&ts)
+                        .ok()
+                        .map(|at| at.with_timezone(&chrono::Utc))
+                });
+            let needs_heal = match &newest {
+                Some(at) => chrono::Utc::now() - *at > stale_after,
+                None => !settings.watchlist.is_empty(),
+            };
+            if needs_heal {
+                match (&backfill_creds, &newest) {
+                    (Some(credentials), at) => {
+                        let from = at
+                            .map(|newest| newest - chrono::Duration::days(5))
+                            .unwrap_or_else(|| chrono::Utc::now() - chrono::Duration::days(365));
+                        println!(
+                            "boot self-heal: stored daily bars end at {:?} — backfilling the gap",
+                            at
+                        );
+                        match lossfunction::runtime::backfill::run_backfill_between(
+                            credentials,
+                            &repository,
+                            &settings.watchlist,
+                            from,
+                            chrono::Utc::now(),
+                        )
+                        .await
+                        {
+                            Ok(report) => println!("boot self-heal: {report}"),
+                            Err(report) => eprintln!(
+                                "boot self-heal FAILED ({report}) — stale-history gate stays ON"
+                            ),
+                        }
+                    }
+                    (None, _) => eprintln!(
+                        "boot self-heal skipped: no backfill credentials — stale-history gate will mute strategy decisions"
+                    ),
+                }
+            }
+        }
         let mode_label = format!("{}-realtime", settings.trading_mode.to_string());
         let realtime = RealtimeLoop::new(
             Arc::clone(&broker),

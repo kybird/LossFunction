@@ -31,9 +31,19 @@ pub struct RealtimeLoop {
     /// fill against; venue brokers price at the venue and stay None.
     mock_feed: Option<Arc<MockBroker>>,
     repository: Repository,
+    /// The strategy universe — the freshness gate checks each member's
+    /// newest completed bar.
+    symbols: Vec<Symbol>,
     /// orders.mode label for strategy orders — the actual trading mode
     /// ("live-realtime"|"paper-realtime"), passed by the assembler.
     mode_label: String,
+    /// Max age of the newest completed daily bar before strategy decisions
+    /// are refused — the data-freshness gate (2026-12-22: month-stale
+    /// bands sold five real positions nobody intended to sell).
+    stale_history_max_age: Duration,
+    /// One-shot latch for the stale-history signal (re-arms when data
+    /// turns fresh again).
+    stale_history_warned: bool,
     cycle_interval: Duration,
     next_cycle: Instant,
     /// Venue fills arrive asynchronously (KIS) — poll open orders no faster
@@ -70,6 +80,7 @@ impl RealtimeLoop {
     ) -> Self {
         let strategy = strategy_registry::build(strategy_key, &symbols, 10)
             .expect("realtime loop requires a registered strategy key");
+        let stale_history_max_age = risk.limits().stale_history_max_age;
         let mut runtime =
             TradingRuntime::new(Arc::clone(&broker), strategy, risk, "rt", history_window);
         let mut seeded = 0usize;
@@ -79,7 +90,9 @@ impl RealtimeLoop {
                 .await
                 .unwrap_or_default();
             for bar in candles {
-                runtime.seed_daily_close(symbol, bar.close);
+                // Stamped with the bar's own wall clock — the decision gates
+                // downstream must see the data's age, not assume it.
+                runtime.seed_daily_close_at(symbol, bar.close, bar.timestamp);
                 seeded += 1;
             }
         }
@@ -93,7 +106,12 @@ impl RealtimeLoop {
             broker,
             mock_feed,
             repository,
+            symbols,
             mode_label: mode_label.to_string(),
+            stale_history_max_age: std::time::Duration::from(
+                stale_history_max_age.to_std().expect("history limit within range"),
+            ),
+            stale_history_warned: false,
             cycle_interval,
             next_cycle: Instant::now(),
             fill_poll_interval,
@@ -188,7 +206,45 @@ impl RealtimeLoop {
             }
         }
 
-        let submitted = self.runtime.run_decision_cycle().await;
+        // Data-freshness gate: no decisions on stale or missing history —
+        // a strategy fed month-old bands will happily liquidate a real
+        // account (2026-12-22 incident). All-or-nothing per cycle: one
+        // stale symbol mutes the whole decision pass, loudly.
+        let now = chrono::Utc::now();
+        let max_age = chrono::TimeDelta::from_std(self.stale_history_max_age)
+            .expect("history limit within range");
+        let stale: Vec<String> = self
+            .symbols
+            .iter()
+            .filter(|symbol| match self.runtime.history_last_bar_at(symbol) {
+                Some(at) => now - at > max_age,
+                None => true, // no data at all — the strictest case
+            })
+            .map(|symbol| symbol.as_str().to_string())
+            .collect();
+        let submitted = if stale.is_empty() {
+            if self.stale_history_warned {
+                self.stale_history_warned = false;
+            }
+            self.runtime.run_decision_cycle().await
+        } else {
+            if !self.stale_history_warned {
+                let _ = self
+                    .repository
+                    .record_event(
+                        "signal.stale_history",
+                        "strategy",
+                        &serde_json::json!({
+                            "stale_symbols": stale,
+                            "max_age_seconds": self.stale_history_max_age.as_secs(),
+                            "action": "strategy decisions muted until history is fresh",
+                        }),
+                    )
+                    .await;
+                self.stale_history_warned = true;
+            }
+            Vec::new()
+        };
         let broker_ids = self.runtime.open_local_orders().clone();
         for (order, rationale) in &submitted {
             self.repository
@@ -589,6 +645,7 @@ mod tests {
                 max_gross_exposure: rust_decimal::Decimal::from(30_000_000),
                 daily_loss_limit: rust_decimal::Decimal::from(500_000),
                 stale_quote_max_age: chrono::TimeDelta::weeks(100),
+                stale_history_max_age: chrono::TimeDelta::days(5),
             },
             chrono::Utc::now,
         ))
@@ -600,6 +657,10 @@ mod tests {
     /// The live same-date tick never enters history (look-ahead guard), so
     /// the decision cycle fires on the seeded cross alone.
     async fn seed_source(source: &Repository) {
+        seed_source_ending(source, 0).await;
+    }
+
+    async fn seed_source_ending(source: &Repository, end_days_back: i64) {
         let symbol = Symbol::parse("005930").unwrap();
         let mut closes = Vec::new();
         closes.extend(std::iter::repeat_n(rust_decimal::Decimal::from(1_000), 20));
@@ -607,12 +668,15 @@ mod tests {
         closes.extend(std::iter::repeat_n(rust_decimal::Decimal::from(970), 4));
         closes.push(rust_decimal::Decimal::from(1_200));
         let mut bars = Vec::new();
+        // Ending TODAY: the decision-freshness gate must see live data —
+        // fixtures seeded in the past would mute every strategy test.
+        let total = closes.len();
+        let end = chrono::Utc::now() - chrono::Duration::days(end_days_back);
         for (day, close) in closes.into_iter().enumerate() {
             bars.push(crate::marketdata::Bar {
                 symbol: symbol.clone(),
                 timeframe: crate::marketdata::Timeframe::Day,
-                timestamp: chrono::Utc.with_ymd_and_hms(2026, 9, 1, 6, 30, 0).unwrap()
-                    + chrono::Duration::days(day as i64),
+                timestamp: end - chrono::Duration::days((total - 1 - day) as i64),
                 open: close,
                 high: close,
                 low: close,
@@ -731,6 +795,67 @@ mod tests {
         // Strategy order rows carry the loop's actual mode label — the
         // assembler passes it ("paper-realtime" here, "live-realtime" live).
         assert!(orders.iter().all(|o| o.mode == "paper-realtime"));
+        // The rationale states WHAT the decision stood on — the data's
+        // as-of date and the feature digest (2026-12-22 forensic gap).
+        assert!(
+            orders.iter().all(|o| o.rationale.contains("data as of")),
+            "rationale must carry the data date, got: {:?}",
+            orders.first().map(|o| o.rationale.clone())
+        );
+    }
+
+    /// The data-freshness gate (2026-12-22 incident): a strategy seeded
+    /// with stale bars must be MUTED — no orders at all — and the mute must
+    /// be announced once on the audit stream.
+    #[tokio::test]
+    async fn stale_history_mutes_strategy_and_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale.db");
+        let repository = Repository::open(path.to_str().unwrap(), Some("test"))
+            .await
+            .unwrap();
+        repository.migrate().await.unwrap();
+        let source = Repository::open(path.to_str().unwrap(), Some("test"))
+            .await
+            .unwrap();
+        // Thirty-day-old bars: the donchian bands are fiction.
+        seed_source_ending(&source, 30).await;
+        let mock = Arc::new(MockBroker::new());
+        let mut realtime = RealtimeLoop::new(
+            Arc::clone(&mock) as Arc<dyn crate::broker::Broker>,
+            Some(mock),
+            risk(),
+            repository.clone(),
+            source,
+            vec![Symbol::parse("005930").unwrap()],
+            "sma-cross",
+            120,
+            Duration::from_millis(0),
+            Duration::ZERO,
+            "paper-realtime",
+        )
+        .await;
+        realtime.on_quote(tick(1, 1_100)).await;
+
+        let orders = realtime.repository.recent_orders(10).await.unwrap();
+        assert!(orders.is_empty(), "stale history must mute the strategy");
+        let events = realtime.repository.recent_audit(20).await.unwrap();
+        let stale_signals: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "signal.stale_history")
+            .collect();
+        assert_eq!(stale_signals.len(), 1, "one mute announcement, not spam");
+
+        // A second tick does not repeat the signal.
+        realtime.on_quote(tick(2, 1_200)).await;
+        let events = realtime.repository.recent_audit(20).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "signal.stale_history")
+                .count(),
+            1
+        );
     }
 
     /// Throttle: two ticks inside one interval persist one quote row for the

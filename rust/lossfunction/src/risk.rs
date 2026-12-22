@@ -24,6 +24,11 @@ pub struct RiskLimits {
     pub max_gross_exposure: Decimal,
     pub daily_loss_limit: Decimal,
     pub stale_quote_max_age: TimeDelta,
+    /// How old the newest completed daily bar may be before strategy
+    /// decisions on that history are refused (2026-12-22: month-stale
+    /// seeded bands fired five real sells nobody intended — stale or
+    /// missing data must gate decisions, not feed them).
+    pub stale_history_max_age: TimeDelta,
 }
 
 impl From<RiskSettings> for RiskLimits {
@@ -37,6 +42,10 @@ impl From<RiskSettings> for RiskLimits {
                 settings.stale_quote_seconds,
             ))
             .expect("stale_quote_seconds within range"),
+            stale_history_max_age: TimeDelta::from_std(Duration::from_secs(
+                settings.stale_history_seconds,
+            ))
+            .expect("stale_history_seconds within range"),
         }
     }
 }
@@ -48,6 +57,7 @@ pub enum RejectionReason {
     StaleMarketData,
     OrderNotionalExceeded,
     PositionQuantityExceeded,
+    SellExceedsOwned,
     GrossExposureExceeded,
     DailyLossLimitExceeded,
 }
@@ -60,6 +70,7 @@ impl RejectionReason {
             RejectionReason::StaleMarketData => "stale_market_data",
             RejectionReason::OrderNotionalExceeded => "order_notional_exceeded",
             RejectionReason::PositionQuantityExceeded => "position_quantity_exceeded",
+            RejectionReason::SellExceedsOwned => "sell_exceeds_owned",
             RejectionReason::GrossExposureExceeded => "gross_exposure_exceeded",
             RejectionReason::DailyLossLimitExceeded => "daily_loss_limit_exceeded",
         }
@@ -95,6 +106,12 @@ impl RiskManager {
             }),
             now: Box::new(Utc::now),
         }
+    }
+
+    /// The configured limits — decision gates read the history-freshness
+    /// limit from here.
+    pub fn limits(&self) -> &RiskLimits {
+        &self.limits
     }
 
     pub fn with_clock(
@@ -203,6 +220,21 @@ impl RiskManager {
                     ),
                 });
             }
+        } else if order.side() == OrderSide::Sell {
+            // The position ledger — never the venue account — is the
+            // sellable surface (2026-12-22: a shared account happily fills
+            // sells the strategy never owned).
+            if order.quantity() > held {
+                return Err(OrderRejected {
+                    reason: RejectionReason::SellExceedsOwned,
+                    detail: format!(
+                        "sell {} {} > owned {} — only what this runtime acquired is sellable",
+                        order.quantity(),
+                        order.symbol(),
+                        held
+                    ),
+                });
+            }
         }
 
         let realized = portfolio.total_realized_pnl();
@@ -253,7 +285,46 @@ mod tests {
             max_gross_exposure: Decimal::from(30_000_000),
             daily_loss_limit: Decimal::from(500_000),
             stale_quote_max_age: TimeDelta::seconds(10),
+            stale_history_max_age: TimeDelta::days(5),
         }
+    }
+
+    /// A sell beyond the position ledger is refused — the ledger, never the
+    /// venue account, is the sellable surface (2026-12-22: a shared account
+    /// filled five sells the strategy never owned).
+    #[test]
+    fn sell_beyond_owned_is_refused() {
+        let risk = RiskManager::with_clock(limits(), now_fn());
+        let portfolio = Portfolio::new()
+            .apply_fill(Fill {
+                client_order_id: "seed".into(),
+                symbol: symbol("005930"),
+                side: OrderSide::Buy,
+                quantity: 5,
+                price: Decimal::from(70_000),
+            })
+            .unwrap();
+        let sell = |quantity: i64, id: &str| {
+            Order::restored(RestoredOrder {
+                client_order_id: id.into(),
+                symbol: symbol("005930"),
+                side: OrderSide::Sell,
+                order_type: OrderType::Market,
+                quantity,
+                limit_price: None,
+                status: crate::domain::order::OrderStatus::Pending,
+                filled_quantity: 0,
+            })
+            .unwrap()
+        };
+        let rejection = risk
+            .check_order(&sell(10, "c-2"), &portfolio, &quotes(NOW, 70_000))
+            .unwrap_err();
+        assert_eq!(rejection.reason.as_str(), "sell_exceeds_owned");
+        // Selling within the ledger passes the ownership gate.
+        assert!(risk
+            .check_order(&sell(5, "c-3"), &portfolio, &quotes(NOW, 70_000))
+            .is_ok());
     }
 
     fn now_fn() -> impl Fn() -> DateTime<Utc> + Send + Sync + Clone + 'static {
@@ -393,7 +464,13 @@ mod tests {
     #[test]
     fn daily_loss_limit_blocks_all_sides() {
         let mut portfolio = Portfolio::new();
-        for (side, price) in [(OrderSide::Buy, 80_000i64), (OrderSide::Sell, 74_000)] {
+        // Two buys, one sell: the seller still HOLDS one share so the
+        // ownership gate lets the sell reach the loss-limit check it tests.
+        for (side, price) in [
+            (OrderSide::Buy, 80_000i64),
+            (OrderSide::Buy, 80_000),
+            (OrderSide::Sell, 74_000),
+        ] {
             portfolio = portfolio
                 .apply_fill(Fill {
                     client_order_id: "x".into(),
@@ -404,7 +481,14 @@ mod tests {
                 })
                 .unwrap();
         }
-        let manager = RiskManager::with_clock(limits(), now_fn());
+        let manager = RiskManager::with_clock(
+            {
+                let mut wide = limits();
+                wide.max_position_quantity = 1_000;
+                wide
+            },
+            now_fn(),
+        );
         for side in [OrderSide::Buy, OrderSide::Sell] {
             let order = Order::restored(RestoredOrder {
                 client_order_id: "c".into(),

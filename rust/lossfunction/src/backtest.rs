@@ -180,6 +180,7 @@ impl BacktestEngine {
             );
 
             let snapshot = MarketSnapshot {
+            history_as_of: HashMap::new(),
                 quotes: live_quotes.clone(),
                 positions: portfolio
                     .positions()
