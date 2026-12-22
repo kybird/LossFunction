@@ -175,7 +175,7 @@ async fn api_help() -> Json<serde_json::Value> {
             },
             {
                 "method": "GET", "path": "/api/status",
-                "description": "전체 상태 스냅샷 — 모드·브로커·전략·킬스위치·WS liveness(원시 epoch ms)·포지션·최근 주문/체결·잡 상태."
+                "description": "전체 상태 스냅샷 — 모드·브로커·realm(저장 영역 memory|mock|real)·cash(라이브에서만: 실계좌 예수금, 부트 그라운딩 시점 값)·전략·킬스위치·WS liveness(원시 epoch ms)·포지션·최근 주문/체결(orders[].mode = 생성 라벨)·잡 상태. live 포지션은 실계좌 잔고 스냅샷(부트마다 재동기화)이지 로컬 누적이 아니다."
             },
             {
                 "method": "POST", "path": "/control/order",
@@ -213,7 +213,7 @@ async fn api_help() -> Json<serde_json::Value> {
             },
             {
                 "method": "POST", "path": "/control/resume",
-                "description": "거래 재개(킬스위치 해제). 바디 불필요.",
+                "description": "거래 재개(킬스위치 해제). 바디 불필요. 운영 원칙(2026-12-21): 활성은 누구나, 해제는 오너 판단으로만 — 에이전트는 호출하지 않는다.",
                 "body": null
             },
             {
@@ -223,13 +223,14 @@ async fn api_help() -> Json<serde_json::Value> {
             },
             {
                 "method": "GET", "path": "/api/watch",
-                "description": "판단 이벤트 롱폴 watch — 기본값은 signal.*(파생 신호·런타임 부팅·WS 이상)·fill.recorded·halt/resume만 전달한다. 생명주기 소음(order.status_changed 등)은 types=로 명시할 때만. 시간 조건(주문 정체·틱 정지)은 서버가 평가해 signal.*로 승격하므로 너는 반응만 하면 된다.",
+                "description": "판단 이벤트 롱폴 watch — 기본값은 signal.*(파생 신호·런타임 부팅·WS 이상·live 부트 그라운딩 signal.live_grounded)·fill.recorded·halt/resume만 전달한다. 생명주기 소음(order.status_changed 등)은 types=로 명시할 때만. 시간 조건(주문 정체·틱 정지)은 서버가 평가해 signal.*로 승격하므로 너는 반응만 하면 된다. 필터는 페이지네이션보다 먼저 적용되므로 last_id는 소음과 무관하게 항상 전진한다.",
                 "params": {
                     "since": "마지막으로 받은 event id (첫 호출은 0으로 시작해 last_id를 저장)",
                     "timeout": "대기 초 (기본 30, 상한 60)",
                     "types": "선택 — 쉼표로 구분된 event_type 필터, 접두사 허용 (예: 'signal.' 는 신호 전체, 'order' 는 주문 계열 전부)"
                 },
-                "response": {"events": [{"id": 1, "event_type": "...", "subject": "...", "payload": {}, "occurred_at": "..."}], "last_id": 1, "timed_out": false}
+                "response": {"events": [{"id": 1, "event_type": "...", "subject": "...", "payload": {}, "occurred_at": "..."}], "last_id": 1, "realm": "real", "timed_out": false},
+                "cursor_contract": "이벤트 스트림은 realm(저장 영역)별로 존재한다 — 응답의 realm을 last_id와 함께 저장하고, realm이 바뀌면(모드 전환) since=0으로 재부트스트랩한다. 옛 커서를 새 realm에 그대로 쓰면 영원히 빈 대기가 된다."
             },
             {
                 "method": "GET", "path": "/strategies",
