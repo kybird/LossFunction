@@ -253,7 +253,7 @@ mod tests {
     }
 
     async fn demo(path: &std::path::Path, seed: u64) -> DemoLoop {
-        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         DemoLoop::new(
             Arc::new(MockBroker::new()),
             risk(),
@@ -287,7 +287,7 @@ mod tests {
         // prove the block end to end.
         let risk = risk();
         risk.activate_kill_switch("test halt");
-        let repository = Repository::open(dir.path().join("c.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("c.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         let mut halted = DemoLoop::new(Arc::new(MockBroker::new()), risk, repository, 7, watch());
@@ -307,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn custom_watchlist_drives_demo_universe() {
         let dir = tempfile::tempdir().unwrap();
-        let repository = Repository::open(dir.path().join("w.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("w.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         let watch = vec![

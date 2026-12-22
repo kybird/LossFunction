@@ -22,6 +22,24 @@ pub enum AssembledBroker {
     Kis { environment: KisEnvironment },
 }
 
+impl AssembledBroker {
+    /// The storage realm this assembly trades in — trading state (orders,
+    /// fills, positions, audit) persists per realm, so a mode switch can
+    /// never surface another mode's positions (2026-12-22 ghost-position
+    /// incident). One realm per assembled broker, decided here once.
+    pub fn realm(&self) -> &'static str {
+        match self {
+            AssembledBroker::Memory => "memory",
+            AssembledBroker::Kis {
+                environment: KisEnvironment::Real,
+            } => "real",
+            AssembledBroker::Kis {
+                environment: KisEnvironment::Mock,
+            } => "mock",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AssemblyError {
     #[error("live broker assembly requires live_trading_confirmed=true and kis_environment=real")]
@@ -30,6 +48,43 @@ pub enum AssemblyError {
     Unavailable(PaperBackend),
     #[error("paper backend must use the mock KIS domain — refusing a real-domain broker under a paper label")]
     PaperRequiresMockDomain,
+    #[error("environment=mock broker assembly requires the mock credential set \
+            (KIS_MOCK_APP_KEY / KIS_MOCK_APP_SECRET / KIS_MOCK_ACCOUNT_NUMBER) — \
+            the real key set is accepted by the mock domain's quotes and only \
+            rejected at order time (EGW02007, 2026-12-21), so an incomplete set \
+            is refused at boot. Issue mock credentials from the KIS 모의투자 portal")]
+    MockCredentialsMissing,
+}
+
+/// The credential set a KIS broker must use for `environment`: mock assembly
+/// draws from the dedicated mock set, real assembly from the canonical KIS_*
+/// set. The two never cross — the mock order domain cannot be reached with
+/// the real key set (or vice versa) without a server-side rejection, so the
+/// pairing is enforced here, at the only place credentials are consumed.
+fn resolve_kis_credentials(
+    settings: &Settings,
+    environment: KisEnvironment,
+) -> Result<(String, String, String), AssemblyError> {
+    match environment {
+        KisEnvironment::Real => Ok((
+            settings.kis_app_key.expose().to_string(),
+            settings.kis_app_secret.expose().to_string(),
+            settings.kis_account_number.clone(),
+        )),
+        KisEnvironment::Mock => {
+            let incomplete = settings.kis_mock_app_key.expose().is_empty()
+                || settings.kis_mock_app_secret.expose().is_empty()
+                || settings.kis_mock_account_number.is_empty();
+            if incomplete {
+                return Err(AssemblyError::MockCredentialsMissing);
+            }
+            Ok((
+                settings.kis_mock_app_key.expose().to_string(),
+                settings.kis_mock_app_secret.expose().to_string(),
+                settings.kis_mock_account_number.clone(),
+            ))
+        }
+    }
 }
 
 /// Build the venue broker selected by the loaded settings. `None` means the
@@ -83,17 +138,18 @@ fn build_kis(
         KisEnvironment::Mock => "mock",
     };
     let base_url = kis_base_url(environment_label).to_string();
+    let (app_key, app_secret, account_number) = resolve_kis_credentials(settings, environment)?;
     let http = reqwest::Client::new();
     let auth = KisAuth::new(
         base_url.clone(),
-        settings.kis_app_key.expose().to_string(),
-        settings.kis_app_secret.expose().to_string(),
+        app_key,
+        app_secret,
         http.clone(),
     )
     .with_token_store(token_store_path(&settings.database_path, environment_label));
     let rest = KisRestClient::new(
         auth,
-        &settings.kis_account_number,
+        &account_number,
         environment_label,
         base_url,
         http,
@@ -106,7 +162,7 @@ fn build_kis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Settings;
+    use crate::config::{Secret, Settings};
 
     #[test]
     fn paper_memory_is_default_and_network_free() {
@@ -182,12 +238,12 @@ mod tests {
 
     #[test]
     fn paper_kis_assembles_mock_domain() {
-        let settings = settings_with(
+        let settings = with_mock_credentials(settings_with(
             TradingMode::Paper,
             false,
             KisEnvironment::Mock,
             PaperBackend::Kis,
-        );
+        ));
         let (broker, assembled) = assemble_broker(&settings).unwrap();
         assert!(broker.is_some());
         assert_eq!(
@@ -196,5 +252,61 @@ mod tests {
                 environment: KisEnvironment::Mock
             }
         );
+    }
+
+    /// EGW02007 (2026-12-21): the real key set passes the mock domain's
+    /// quotes and is only rejected at order time. A mock assembly without
+    /// the dedicated mock set must therefore refuse at boot, never assemble
+    /// with the real set.
+    #[test]
+    fn paper_kis_mock_without_mock_credentials_refused() {
+        let settings = settings_with(
+            TradingMode::Paper,
+            false,
+            KisEnvironment::Mock,
+            PaperBackend::Kis,
+        );
+        assert!(matches!(
+            assemble_broker(&settings),
+            Err(AssemblyError::MockCredentialsMissing)
+        ));
+    }
+
+    #[test]
+    fn mock_environment_selects_mock_credential_set() {
+        let settings = with_mock_credentials(settings_with(
+            TradingMode::Paper,
+            false,
+            KisEnvironment::Mock,
+            PaperBackend::Kis,
+        ));
+        let (app_key, _app_secret, account_number) =
+            resolve_kis_credentials(&settings, KisEnvironment::Mock).unwrap();
+        assert_eq!(app_key, "mock-app-key");
+        assert_eq!(account_number, "87654321-01");
+    }
+
+    /// Live regression guard: real assembly keeps drawing from the canonical
+    /// KIS_* set even when a mock set is present.
+    #[test]
+    fn real_environment_selects_canonical_credential_set() {
+        let settings = with_mock_credentials(settings_with(
+            TradingMode::Live,
+            true,
+            KisEnvironment::Real,
+            PaperBackend::Kis,
+        ));
+        let (app_key, _app_secret, account_number) =
+            resolve_kis_credentials(&settings, KisEnvironment::Real).unwrap();
+        assert_eq!(app_key, "real-app-key");
+        assert_eq!(account_number, "12345678-01");
+    }
+
+    fn with_mock_credentials(mut settings: Settings) -> Settings {
+        settings.kis_app_key = Secret::new("real-app-key");
+        settings.kis_mock_app_key = Secret::new("mock-app-key");
+        settings.kis_mock_app_secret = Secret::new("mock-app-secret");
+        settings.kis_mock_account_number = "87654321-01".into();
+        settings
     }
 }

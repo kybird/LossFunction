@@ -177,7 +177,7 @@ mod tests {
     #[tokio::test]
     async fn unreachable_venue_settles_failed_with_audit() {
         let dir = tempfile::tempdir().unwrap();
-        let repository = Repository::open(dir.path().join("bf.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("bf.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         repository.migrate().await.unwrap();

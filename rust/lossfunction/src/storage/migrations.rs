@@ -1,10 +1,25 @@
-//! Numbered, idempotent schema migrations (SQLite dialect).
+//! Numbered, idempotent schema migrations (SQLite dialect) — two tracks.
 //!
 //! Same schema as the reference implementation: money INTEGER in 1e-4 KRW,
 //! timestamps TEXT UTC ISO-8601 app-supplied, JSON TEXT payloads.
+//!
+//! Tracks (realm separation, 2026-12-22): market data (quotes/candles/
+//! watchlist/strategy_suggestions) lives in the shared database every mode
+//! reads; trading state (orders/fills/positions/audit_log/runtime_state/
+//! open_orders) lives in a per-realm database (memory/mock/real) selected at
+//! assembly. The audit log follows the trading track deliberately: WAL mode
+//! gives no atomicity across ATTACHed files, so keeping audit-in-write-path
+//! (same transaction as the trading write it describes) requires the audit
+//! table to share the trading database. Number spaces are disjoint (market
+//! 1..99 reusing the pre-split numbers so legacy shared databases skip them
+//! as already applied; trading 201.. for the always-fresh realm files).
 
 use sqlx::{Row, SqlitePool};
 
+/// Market + shared tables. Version numbers 1/3/4 are the pre-split numbers
+/// of these statements — a legacy (pre-split) shared database has them
+/// recorded as applied and skips cleanly; its inert trading tables are left
+/// untouched as paper-era history.
 const MIGRATION_1: &str = r#"
 CREATE TABLE quotes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -26,53 +41,6 @@ CREATE TABLE candles (
     volume    INTEGER NOT NULL,
     PRIMARY KEY (symbol, timeframe, ts)
 );
-
-CREATE TABLE orders (
-    client_order_id TEXT PRIMARY KEY,
-    broker_order_id TEXT UNIQUE,
-    symbol        TEXT NOT NULL,
-    side          TEXT NOT NULL,
-    order_type    TEXT NOT NULL,
-    quantity      INTEGER NOT NULL,
-    limit_price   INTEGER,
-    status        TEXT NOT NULL,
-    mode          TEXT NOT NULL DEFAULT 'paper',
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL
-);
-CREATE INDEX orders_status_idx ON orders (status);
-
-CREATE TABLE fills (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    client_order_id TEXT NOT NULL REFERENCES orders (client_order_id),
-    quantity        INTEGER NOT NULL,
-    price           INTEGER NOT NULL,
-    executed_at     TEXT NOT NULL,
-    UNIQUE (client_order_id, executed_at, quantity, price)
-);
-
-CREATE TABLE positions (
-    symbol        TEXT PRIMARY KEY,
-    quantity      INTEGER NOT NULL,
-    average_price INTEGER NOT NULL,
-    as_of         TEXT NOT NULL
-);
-
-CREATE TABLE audit_log (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_type  TEXT NOT NULL,
-    subject     TEXT,
-    payload     TEXT NOT NULL,
-    occurred_at TEXT NOT NULL
-);
-CREATE INDEX audit_subject_idx ON audit_log (subject, occurred_at DESC);
-"#;
-
-/// Fills gain the display columns symbol/side (they previously lived only
-/// in the audit payload — the status page needs them directly).
-const MIGRATION_2: &str = r#"
-ALTER TABLE fills ADD COLUMN symbol TEXT NOT NULL DEFAULT '';
-ALTER TABLE fills ADD COLUMN side TEXT NOT NULL DEFAULT '';
 "#;
 
 /// The watchlist becomes a first-class, editable, persistent state.
@@ -96,15 +64,65 @@ CREATE TABLE strategy_suggestions (
 );
 "#;
 
-/// Order rationale snapshot (owner request 2026-11-21): why the strategy
-/// bought/sold, captured at order creation so fills can show the reason.
-const MIGRATION_5: &str = r#"
-ALTER TABLE orders ADD COLUMN rationale TEXT NOT NULL DEFAULT '';
+const MARKET_MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_1),
+    (3, MIGRATION_3),
+    (4, MIGRATION_4),
+];
+
+/// Trading tables (realm database) — the final schema in two steps. Realm
+/// databases are always fresh, so the pre-split ALTERs (fills symbol/side,
+/// orders rationale) are folded into the base statements. Versions start at
+/// 201: a namespace no legacy database ever recorded, so a realm file can
+/// never mistake itself for partially migrated.
+const MIGRATION_201: &str = r#"
+CREATE TABLE orders (
+    client_order_id TEXT PRIMARY KEY,
+    broker_order_id TEXT UNIQUE,
+    symbol        TEXT NOT NULL,
+    side          TEXT NOT NULL,
+    order_type    TEXT NOT NULL,
+    quantity      INTEGER NOT NULL,
+    limit_price   INTEGER,
+    status        TEXT NOT NULL,
+    mode          TEXT NOT NULL DEFAULT 'paper',
+    rationale     TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX orders_status_idx ON orders (status);
+
+CREATE TABLE fills (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_order_id TEXT NOT NULL REFERENCES orders (client_order_id),
+    symbol          TEXT NOT NULL DEFAULT '',
+    side            TEXT NOT NULL DEFAULT '',
+    quantity        INTEGER NOT NULL,
+    price           INTEGER NOT NULL,
+    executed_at     TEXT NOT NULL,
+    UNIQUE (client_order_id, executed_at, quantity, price)
+);
+
+CREATE TABLE positions (
+    symbol        TEXT PRIMARY KEY,
+    quantity      INTEGER NOT NULL,
+    average_price INTEGER NOT NULL,
+    as_of         TEXT NOT NULL
+);
+
+CREATE TABLE audit_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type  TEXT NOT NULL,
+    subject     TEXT,
+    payload     TEXT NOT NULL,
+    occurred_at TEXT NOT NULL
+);
+CREATE INDEX audit_subject_idx ON audit_log (subject, occurred_at DESC);
 "#;
 
 /// Restart state preservation (2026-12-21): the runtime's own memory —
 /// live epoch marker, open-order tracking for polling/cancel resumption.
-const MIGRATION_6: &str = r#"
+const MIGRATION_202: &str = r#"
 CREATE TABLE runtime_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -118,17 +136,28 @@ CREATE TABLE open_orders (
 );
 "#;
 
-const MIGRATIONS: &[(i64, &str)] = &[
-    (1, MIGRATION_1),
-    (2, MIGRATION_2),
-    (3, MIGRATION_3),
-    (4, MIGRATION_4),
-    (5, MIGRATION_5),
-    (6, MIGRATION_6),
-];
+const TRADING_MIGRATIONS: &[(i64, &str)] = &[(201, MIGRATION_201), (202, MIGRATION_202)];
 
-/// Apply pending migrations; returns versions applied this run.
-pub async fn apply(pool: &SqlitePool) -> Result<Vec<i64>, sqlx::Error> {
+/// Which track a database file holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    /// Shared market data (quotes, candles, watchlist, suggestions).
+    Market,
+    /// Per-realm trading state (orders, fills, positions, audit, runtime).
+    Trading,
+}
+
+impl Track {
+    fn migrations(self) -> &'static [(i64, &'static str)] {
+        match self {
+            Track::Market => MARKET_MIGRATIONS,
+            Track::Trading => TRADING_MIGRATIONS,
+        }
+    }
+}
+
+/// Apply pending migrations for `track`; returns versions applied this run.
+pub async fn apply(pool: &SqlitePool, track: Track) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (\
          version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
@@ -145,7 +174,7 @@ pub async fn apply(pool: &SqlitePool) -> Result<Vec<i64>, sqlx::Error> {
         .collect();
 
     let mut newly_applied = Vec::new();
-    for (version, sql) in MIGRATIONS {
+    for (version, sql) in track.migrations() {
         if applied.contains(version) {
             continue;
         }

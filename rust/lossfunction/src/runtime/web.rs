@@ -1226,7 +1226,7 @@ mod tests {
     async fn fills_read_back_with_symbol_and_side() {
         let dir = tempfile::tempdir().unwrap();
         let repository =
-            crate::storage::Repository::open(dir.path().join("fills.db").to_str().unwrap())
+            crate::storage::Repository::open(dir.path().join("fills.db").to_str().unwrap(), Some("test"))
                 .await
                 .unwrap();
         repository.migrate().await.unwrap();

@@ -54,6 +54,10 @@ pub enum QuotesSource {
 pub struct Secret(String);
 
 impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Secret(value.into())
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -96,6 +100,13 @@ pub struct Settings {
     pub kis_app_key: Secret,
     pub kis_app_secret: Secret,
     pub kis_account_number: String,
+    /// Mock-domain credential set — the broker refuses to assemble against
+    /// the mock order domain without it. The real key set passes the mock
+    /// domain's quotes/WS and is only rejected at order time (KIS EGW02007,
+    /// 2026-12-21), so separation is enforced at boot instead.
+    pub kis_mock_app_key: Secret,
+    pub kis_mock_app_secret: Secret,
+    pub kis_mock_account_number: String,
     pub database_path: String,
     pub risk: RiskSettings,
     /// Bounded past-closes window handed to indicator strategies.
@@ -117,6 +128,9 @@ impl Default for Settings {
             kis_app_key: Secret::default(),
             kis_app_secret: Secret::default(),
             kis_account_number: String::new(),
+            kis_mock_app_key: Secret::default(),
+            kis_mock_app_secret: Secret::default(),
+            kis_mock_account_number: String::new(),
             database_path: "data/lossfunction.db".to_string(),
             risk: RiskSettings::default(),
             history_window_bars: 120,
@@ -214,6 +228,12 @@ impl Settings {
         settings.kis_app_key = Secret(read_optional("KIS_APP_KEY")?.unwrap_or_default());
         settings.kis_app_secret = Secret(read_optional("KIS_APP_SECRET")?.unwrap_or_default());
         settings.kis_account_number = read_optional("KIS_ACCOUNT_NUMBER")?.unwrap_or_default();
+        settings.kis_mock_app_key =
+            Secret(read_optional("KIS_MOCK_APP_KEY")?.unwrap_or_default());
+        settings.kis_mock_app_secret =
+            Secret(read_optional("KIS_MOCK_APP_SECRET")?.unwrap_or_default());
+        settings.kis_mock_account_number =
+            read_optional("KIS_MOCK_ACCOUNT_NUMBER")?.unwrap_or_default();
         if let Some(source) = read_optional("QUOTES_SOURCE")? {
             settings.quotes_source = match source.to_ascii_lowercase().as_str() {
                 "none" | "" => QuotesSource::None,

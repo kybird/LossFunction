@@ -397,6 +397,13 @@ impl TradingRuntime {
         let Ok(positions) = self.broker.positions().await else {
             return;
         };
+        self.ground_portfolio(&positions);
+    }
+
+    /// Replace local portfolio state with the given broker-side positions
+    /// (the boot-grounding core: live starts from the account's truth, not
+    /// from local history).
+    pub fn ground_portfolio(&mut self, positions: &[crate::broker::Position]) {
         let mut next = Portfolio::new();
         for position in positions {
             if position.quantity == 0 {

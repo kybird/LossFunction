@@ -5,6 +5,16 @@
 //! - timestamps are app-supplied UTC ISO-8601 text (no DB clock defaults);
 //! - every trading-state write records an audit row in the same transaction;
 //! - numbered migrations tracked in `schema_migrations` (idempotent).
+//!
+//! Realm separation (2026-12-22): market data (quotes/candles/watchlist/
+//! strategy_suggestions) lives in the shared database at `DATABASE_PATH`;
+//! trading state (orders/fills/positions/audit_log/runtime_state/open_orders)
+//! lives in a per-realm database (`<stem>-trading-<realm>.db`, realm =
+//! memory|mock|real, selected at broker assembly). The audit log follows the
+//! trading track because WAL mode gives no atomicity across ATTACHed files —
+//! audit-in-write-path requires the audit table to share the trading
+//! database. Market-only consumers open with `None` and fail loudly on any
+//! trading operation.
 
 mod migrations;
 mod money;
@@ -28,15 +38,49 @@ pub enum StorageError {
     Internal(String),
 }
 
-/// Clone is cheap — the pool is reference-counted; spawned background tasks
-/// (e.g. backfill) take their own handle.
+/// Clone is cheap — the pools are reference-counted; spawned background
+/// tasks (e.g. backfill) take their own handle.
 #[derive(Clone)]
 pub struct Repository {
-    pool: SqlitePool,
+    /// Shared market-data pool (quotes, candles, watchlist, suggestions).
+    market: SqlitePool,
+    /// Per-realm trading pool (orders, fills, positions, audit, runtime
+    /// state). None for market-only consumers — trading methods refuse.
+    trading: Option<SqlitePool>,
+}
+
+/// `<database_path>` + realm → the sibling trading database path:
+/// `data/lossfunction.db` + `real` → `data/lossfunction-trading-real.db`.
+/// String surgery (not `Path`) so separators stay exactly as given — the
+/// deploy target is Linux while dev tests run on Windows.
+pub fn trading_db_path(database_path: &str, realm: &str) -> String {
+    let separator = database_path
+        .rfind('/')
+        .map(|slash| (slash, '/'))
+        .or_else(|| database_path.rfind('\\').map(|backslash| (backslash, '\\')));
+    let (dir, file) = match separator {
+        Some((at, _)) => database_path.split_at(at + 1),
+        None => ("", database_path),
+    };
+    let stem_end = file.rfind('.').unwrap_or(file.len());
+    let extension = file.rfind('.').map(|dot| &file[dot..]);
+    match extension {
+        Some(ext) => format!("{dir}{}-trading-{realm}{ext}", &file[..stem_end]),
+        None => format!("{dir}{file}-trading-{realm}.db"),
+    }
 }
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// Escape LIKE metacharacters so a filter term never widens into a pattern
+/// ("we%ird" must not match everything).
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Stored timestamps are app-supplied RFC3339 — a row that is not (corrupt
@@ -51,37 +95,80 @@ fn parse_ts(raw: &str) -> Result<DateTime<Utc>, StorageError> {
 }
 
 impl Repository {
-    /// Open (creating if needed) the database in WAL mode and apply
-    /// pending migrations.
-    pub async fn open(path: &str) -> Result<Self, StorageError> {
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| StorageError::Internal(error.to_string()))?;
+    /// Open (creating if needed) the shared market database in WAL mode and,
+    /// when `realm` is given, its sibling trading database. `None` opens a
+    /// market-only repository (backfill/optimize tools) — trading methods
+    /// then fail loudly instead of silently landing in a junk file.
+    pub async fn open(path: &str, realm: Option<&str>) -> Result<Self, StorageError> {
+        async fn open_pool(path: &str) -> Result<SqlitePool, StorageError> {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| StorageError::Internal(error.to_string()))?;
+                }
+            }
+            let options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(std::time::Duration::from_millis(5_000))
+                .foreign_keys(true);
+            Ok(SqlitePool::connect_with(options).await?)
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(std::time::Duration::from_millis(5_000))
-            .foreign_keys(true);
-        let pool = SqlitePool::connect_with(options).await?;
-        let repository = Self { pool };
-        repository.migrate().await?;
-        Ok(repository)
+
+        let market = open_pool(path).await?;
+        migrations::apply(&market, migrations::Track::Market)
+            .await
+            .map_err(StorageError::Db)?;
+        let trading = match realm {
+            Some(realm) => {
+                let pool = open_pool(&trading_db_path(path, realm)).await?;
+                migrations::apply(&pool, migrations::Track::Trading)
+                    .await
+                    .map_err(StorageError::Db)?;
+                Some(pool)
+            }
+            None => None,
+        };
+        Ok(Self { market, trading })
     }
 
     pub async fn close(self) {
-        self.pool.close().await;
+        self.market.close().await;
+        if let Some(trading) = self.trading {
+            trading.close().await;
+        }
     }
 
+    /// Re-run pending migrations on both tracks (idempotent no-op after
+    /// `open` already applied them).
     pub async fn migrate(&self) -> Result<Vec<i64>, StorageError> {
-        migrations::apply(&self.pool)
+        let mut applied = migrations::apply(&self.market, migrations::Track::Market)
             .await
-            .map_err(StorageError::Db)
+            .map_err(StorageError::Db)?;
+        if let Some(trading) = &self.trading {
+            applied.extend(
+                migrations::apply(trading, migrations::Track::Trading)
+                    .await
+                    .map_err(StorageError::Db)?,
+            );
+        }
+        Ok(applied)
+    }
+
+    /// The trading pool — market-only repositories refuse loudly.
+    fn trading(&self) -> Result<&SqlitePool, StorageError> {
+        self.trading.as_ref().ok_or_else(|| {
+            StorageError::Internal(
+                "trading store not opened — this repository is market-only (no realm); \
+                 trading operations require Repository::open(path, Some(realm))"
+                    .to_string(),
+            )
+        })
     }
 
     async fn write(&self) -> Result<Transaction<'_, Sqlite>, StorageError> {
-        Ok(self.pool.begin().await?)
+        Ok(self.trading()?.begin().await?)
     }
 
     // ── quotes ─────────────────────────────────────────────────────
@@ -100,7 +187,7 @@ impl Repository {
         .bind(money_to_int(price))
         .bind(quoted_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
         .bind(now_iso())
-        .execute(&self.pool)
+        .execute(&self.market)
         .await?;
         Ok(())
     }
@@ -111,7 +198,7 @@ impl Repository {
             "SELECT symbol, price FROM quotes \
              WHERE id IN (SELECT MAX(id) FROM quotes GROUP BY symbol)",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.market)
         .await?;
         rows.iter()
             .map(|row| {
@@ -135,7 +222,7 @@ impl Repository {
         &self,
         bars: &[crate::marketdata::Bar],
     ) -> Result<u64, StorageError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.market.begin().await?;
         let mut written = 0u64;
         for bar in bars {
             let result = sqlx::query(
@@ -170,7 +257,7 @@ impl Repository {
     pub async fn latest_candle_dates(&self) -> Result<Vec<(String, String)>, StorageError> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT symbol, MAX(ts) FROM candles GROUP BY symbol ORDER BY symbol")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.market)
                 .await?;
         Ok(rows)
     }
@@ -181,7 +268,7 @@ impl Repository {
     pub async fn watchlist(&self) -> Result<Vec<Symbol>, StorageError> {
         let rows: Vec<String> =
             sqlx::query_scalar("SELECT symbol FROM watchlist ORDER BY position, symbol")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.market)
                 .await?;
         rows.into_iter()
             .map(|raw| Symbol::parse(&raw).map_err(|_| StorageError::BadSymbol(raw.clone())))
@@ -200,7 +287,7 @@ impl Repository {
         .bind(symbol.as_str())
         .bind(now_iso())
         .bind(source)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.market)
         .await?;
         Ok(inserted.is_some())
     }
@@ -209,7 +296,7 @@ impl Repository {
     pub async fn remove_from_watchlist(&self, symbol: &Symbol) -> Result<bool, StorageError> {
         let result = sqlx::query("DELETE FROM watchlist WHERE symbol = ?1")
             .bind(symbol.as_str())
-            .execute(&self.pool)
+            .execute(&self.market)
             .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -217,7 +304,7 @@ impl Repository {
     /// First-boot seeding: only when the table is empty.
     pub async fn seed_watchlist(&self, symbols: &[Symbol]) -> Result<(), StorageError> {
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM watchlist")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.market)
             .await?;
         if count > 0 {
             return Ok(());
@@ -244,7 +331,7 @@ impl Repository {
         .bind(improvement)
         .bind(metrics_json.to_string())
         .bind(now_iso())
-        .execute(&self.pool)
+        .execute(&self.market)
         .await?;
         Ok(())
     }
@@ -256,7 +343,7 @@ impl Repository {
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT strategy_key, params_label, improvement FROM strategy_suggestions",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.market)
         .await?;
         Ok(rows)
     }
@@ -264,7 +351,7 @@ impl Repository {
     /// Total stored candle rows — backfill sanity check.
     pub async fn candle_count(&self) -> Result<i64, StorageError> {
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM candles")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.market)
             .await?;
         Ok(count)
     }
@@ -281,7 +368,7 @@ impl Repository {
         )
         .bind(symbol.as_str())
         .bind(timeframe.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.market)
         .await?;
         rows.iter()
             .map(|row| {
@@ -388,17 +475,18 @@ impl Repository {
 
     pub async fn recent_orders(&self, limit: i64) -> Result<Vec<RecentOrder>, StorageError> {
         let rows = sqlx::query(
-            "SELECT client_order_id, symbol, side, quantity, limit_price, status, \
+            "SELECT client_order_id, symbol, side, quantity, limit_price, status, mode, \
              COALESCE(rationale, '') AS rationale, \
              created_at FROM orders ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.trading()?)
         .await?;
         rows.iter()
             .map(|row| {
                 Ok(RecentOrder {
                     client_order_id: row.try_get("client_order_id")?,
+                    mode: row.try_get("mode")?,
                     symbol: row.try_get::<String, _>("symbol")?,
                     side: row.try_get("side")?,
                     quantity: row.try_get("quantity")?,
@@ -467,7 +555,7 @@ impl Repository {
              ORDER BY f.executed_at DESC, f.id DESC LIMIT ?1",
         )
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.trading()?)
         .await?;
         rows.iter()
             .map(|row| {
@@ -496,7 +584,7 @@ impl Repository {
         )
         .bind(symbol.as_str())
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.market)
         .await?;
         let mut prices: Vec<Price> = rows.into_iter().map(int_to_money).collect();
         prices.reverse(); // oldest first, left-to-right reading order
@@ -512,6 +600,22 @@ impl Repository {
         average_price: Price,
     ) -> Result<(), StorageError> {
         let mut tx = self.write().await?;
+        // Change detection: the realtime loop calls this every cycle per
+        // open position; an unconditional audit row was ~7,200 noise events
+        // per position-hour that drowned the watch stream (and, before the
+        // SQL-side filter, stalled its cursor entirely).
+        let unchanged = sqlx::query(
+            "SELECT 1 FROM positions WHERE symbol = ?1 AND quantity = ?2 AND average_price = ?3",
+        )
+        .bind(symbol.as_str())
+        .bind(quantity)
+        .bind(money_to_int(average_price))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if unchanged.is_some() {
+            tx.commit().await?;
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO positions (symbol, quantity, average_price, as_of) \
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT (symbol) DO UPDATE SET \
@@ -537,10 +641,49 @@ impl Repository {
         Ok(())
     }
 
+    /// Replace the whole positions table with an account snapshot
+    /// (boot grounding): delete + insert in one transaction, announced by a
+    /// single `signal.live_grounded` audit row (not per-row noise). Rows the
+    /// account no longer holds disappear — that is the point.
+    pub async fn replace_positions(
+        &self,
+        positions: &[crate::broker::Position],
+        cash: Option<Price>,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.write().await?;
+        sqlx::query("DELETE FROM positions")
+            .execute(&mut *tx)
+            .await?;
+        for position in positions {
+            sqlx::query(
+                "INSERT INTO positions (symbol, quantity, average_price, as_of) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(position.symbol.as_str())
+            .bind(position.quantity)
+            .bind(money_to_int(position.average_price))
+            .bind(now_iso())
+            .execute(&mut *tx)
+            .await?;
+        }
+        audit(
+            &mut tx,
+            "signal.live_grounded",
+            "restore",
+            &serde_json::json!({
+                "positions": positions.len(),
+                "cash": cash.map(|value| value.to_string()),
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn positions(&self) -> Result<Vec<StoredPosition>, StorageError> {
         let rows =
             sqlx::query("SELECT symbol, quantity, average_price FROM positions ORDER BY symbol")
-                .fetch_all(&self.pool)
+                .fetch_all(self.trading()?)
                 .await?;
         rows.iter()
             .map(|row| {
@@ -569,20 +712,55 @@ impl Repository {
     }
 
     /// Audit events after cursor `since`, oldest first — the watch source.
-    /// `types` filters by event_type when non-empty (exact match).
+    /// `types` filters by event_type when non-empty: exact match or family
+    /// prefix ("signal." matches signal.*). The filter runs in SQL so
+    /// `LIMIT 200` pages over MATCHING events only — filtering after the
+    /// limit stranded judgment events behind noise windows and stalled
+    /// cursor loops (a8e7ad0 regression, 2026-12-22).
     pub async fn audit_since(
         &self,
         since: i64,
         types: Option<&[String]>,
     ) -> Result<Vec<AuditEvent>, StorageError> {
-        let rows = sqlx::query(
-            "SELECT id, event_type, subject, payload, occurred_at FROM audit_log              WHERE id > ?1 ORDER BY id ASC LIMIT 200",
-        )
-        .bind(since)
-        .fetch_all(&self.pool)
-        .await?;
-        let events: Vec<AuditEvent> = rows
-            .iter()
+        let rows = match types {
+            Some(filter) if !filter.is_empty() => {
+                // All placeholders unnumbered: mixing ?1 with plain ? made the
+                // driver's parameter indexing disagree with SQLite's.
+                let mut sql = String::from(
+                    "SELECT id, event_type, subject, payload, occurred_at FROM audit_log \
+                     WHERE id > ? AND (",
+                );
+                for (index, _) in filter.iter().enumerate() {
+                    if index > 0 {
+                        sql.push_str(" OR ");
+                    }
+                    sql.push_str("(event_type = ? OR event_type LIKE ? ESCAPE '\\')");
+                }
+                sql.push_str(") ORDER BY id ASC LIMIT 200");
+                let mut query = sqlx::query(&sql).bind(since);
+                for item in filter {
+                    // A term ending in '.' is already a family prefix; a bare
+                    // term gets one appended ("signal" behaves like "signal."
+                    // but never matches "signalx").
+                    let prefix = if item.ends_with('.') {
+                        escape_like(item)
+                    } else {
+                        format!("{}.", escape_like(item))
+                    };
+                    query = query.bind(item).bind(format!("{prefix}%"));
+                }
+                query.fetch_all(self.trading()?).await?
+            }
+            _ => {
+                sqlx::query(
+                    "SELECT id, event_type, subject, payload, occurred_at FROM audit_log              WHERE id > ?1 ORDER BY id ASC LIMIT 200",
+                )
+                .bind(since)
+                .fetch_all(self.trading()?)
+                .await?
+            }
+        };
+        rows.iter()
             .map(|row| {
                 Ok(AuditEvent {
                     id: row.try_get("id")?,
@@ -593,26 +771,14 @@ impl Repository {
                     occurred_at: parse_ts(row.try_get("occurred_at")?)?,
                 })
             })
-            .collect::<Result<_, StorageError>>()?;
-        Ok(match types {
-            Some(filter) if !filter.is_empty() => events
-                .into_iter()
-                .filter(|event| {
-                    // Prefix semantics: "signal." matches the whole family.
-                    filter.iter().any(|t| {
-                        t == &event.event_type || event.event_type.starts_with(&format!("{t}."))
-                    })
-                })
-                .collect(),
-            _ => events,
-        })
+            .collect()
     }
 
     /// Key-value runtime state (e.g. the live epoch marker).
     pub async fn state_get(&self, key: &str) -> Result<Option<String>, StorageError> {
         let row = sqlx::query("SELECT value FROM runtime_state WHERE key = ?1")
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.trading()?)
             .await?;
         Ok(row.map(|r| r.try_get::<String, _>("value")).transpose()?)
     }
@@ -623,7 +789,7 @@ impl Repository {
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
+        .execute(self.trading()?)
         .await?;
         Ok(())
     }
@@ -642,7 +808,7 @@ impl Repository {
         .bind(broker_order_id)
         .bind(status)
         .bind(now_iso())
-        .execute(&self.pool)
+        .execute(self.trading()?)
         .await?;
         Ok(())
     }
@@ -650,7 +816,7 @@ impl Repository {
     pub async fn delete_open_order(&self, client_order_id: &str) -> Result<(), StorageError> {
         sqlx::query("DELETE FROM open_orders WHERE client_order_id = ?1")
             .bind(client_order_id)
-            .execute(&self.pool)
+            .execute(self.trading()?)
             .await?;
         Ok(())
     }
@@ -662,7 +828,7 @@ impl Repository {
         let rows = sqlx::query(
             "SELECT client_order_id, broker_order_id, status, created_at FROM open_orders ORDER BY created_at",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.trading()?)
         .await?;
         Ok(rows
             .iter()
@@ -687,7 +853,7 @@ impl Repository {
             "SELECT symbol, side, quantity, price FROM fills              WHERE executed_at > ?1 ORDER BY executed_at ASC",
         )
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(self.trading()?)
         .await?;
         Ok(rows
             .iter()
@@ -708,7 +874,7 @@ impl Repository {
              ORDER BY id DESC LIMIT ?1",
         )
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.trading()?)
         .await?;
         let mut events: Vec<AuditRow> = rows
             .iter()
@@ -750,6 +916,9 @@ async fn audit(
 pub struct RecentOrder {
     pub client_order_id: String,
     pub symbol: String,
+    /// Source label recorded at creation ("live-realtime", "paper-realtime",
+    /// "hermes", …) — which mode/actor produced this order.
+    pub mode: String,
     /// Why the strategy decided this trade (snapshot at order creation).
     pub rationale: String,
     pub side: String,
@@ -806,10 +975,28 @@ mod tests {
 
     async fn repo() -> (tempfile::TempDir, Repository) {
         let dir = tempfile::tempdir().unwrap();
-        let repository = Repository::open(dir.path().join("test.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("test.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         (dir, repository)
+    }
+
+    async fn repo_market_only() -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = Repository::open(dir.path().join("test.db").to_str().unwrap(), None)
+            .await
+            .unwrap();
+        (dir, repository)
+    }
+
+    async fn tables(pool: &SqlitePool) -> Vec<String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        rows.into_iter().map(|(name,)| name).collect()
     }
 
     fn order(id: &str, status: OrderStatus) -> Order {
@@ -827,37 +1014,269 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrations_are_idempotent() {
+    async fn migrations_are_idempotent_per_track() {
         let (_dir, repository) = repo().await;
         let again = repository.migrate().await.unwrap();
         assert!(again.is_empty());
 
-        let (version,): (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_migrations")
-            .fetch_one(&repository.pool)
+        // Shared market track: versions {1, 3, 4}, market tables only.
+        let (market_version,): (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_migrations")
+            .fetch_one(&repository.market)
             .await
             .unwrap();
-        assert_eq!(version, 6); // latest registered migration
+        assert_eq!(market_version, 4);
+        let market_tables = tables(&repository.market).await;
+        for expected in ["quotes", "candles", "watchlist", "strategy_suggestions"] {
+            assert!(market_tables.contains(&expected.to_string()), "missing {expected}");
+        }
+        assert!(!market_tables.contains(&"orders".to_string()));
 
-        let tables: Vec<(String,)> = sqlx::query_as(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-        )
-        .fetch_all(&repository.pool)
-        .await
-        .unwrap();
-        let names: Vec<String> = tables.into_iter().map(|(n,)| n).collect();
+        // Realm trading track: versions {201, 202}, trading + audit tables.
+        let trading = repository.trading().unwrap();
+        let (trading_version,): (i64,) =
+            sqlx::query_as("SELECT MAX(version) FROM schema_migrations")
+                .fetch_one(trading)
+                .await
+                .unwrap();
+        assert_eq!(trading_version, 202);
+        let trading_tables = tables(trading).await;
         for expected in [
-            "quotes",
-            "candles",
             "orders",
             "fills",
             "positions",
             "audit_log",
-            "schema_migrations",
             "runtime_state",
             "open_orders",
         ] {
-            assert!(names.contains(&expected.to_string()), "missing {expected}");
+            assert!(
+                trading_tables.contains(&expected.to_string()),
+                "missing {expected}"
+            );
         }
+    }
+
+    /// Realm separation (2026-12-22 ghost-position incident): trading state a
+    /// paper/memory run leaves behind must be invisible to the real realm,
+    /// while market data stays shared.
+    #[tokio::test]
+    async fn realms_isolate_trading_state_but_share_market_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let market_path = dir.path().join("lossfunction.db");
+        let paper = Repository::open(market_path.to_str().unwrap(), Some("memory"))
+            .await
+            .unwrap();
+        paper
+            .create_order(&order("paper-1", OrderStatus::Filled), "paper", "sim")
+            .await
+            .unwrap();
+        assert!(
+            paper
+                .record_fill(
+                    "paper-1",
+                    &Symbol::parse("005930").unwrap(),
+                    OrderSide::Buy,
+                    10,
+                    Decimal::from(79_000),
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+        );
+        paper
+            .upsert_position(&Symbol::parse("005930").unwrap(), 10, Decimal::from(79_000))
+            .await
+            .unwrap();
+        paper
+            .upsert_candles(&[crate::marketdata::Bar {
+                symbol: Symbol::parse("005930").unwrap(),
+                timeframe: crate::marketdata::Timeframe::Day,
+                timestamp: Utc::now(),
+                open: Decimal::from(79_000),
+                high: Decimal::from(79_000),
+                low: Decimal::from(79_000),
+                close: Decimal::from(79_000),
+                volume: 1,
+            }])
+            .await
+            .unwrap();
+
+        let real = Repository::open(market_path.to_str().unwrap(), Some("real"))
+            .await
+            .unwrap();
+        assert!(real.positions().await.unwrap().is_empty());
+        assert!(real.recent_orders(10).await.unwrap().is_empty());
+        assert!(real.recent_fills(10).await.unwrap().is_empty());
+        // Market data is shared across realms — no per-realm backfill.
+        assert_eq!(real.candle_count().await.unwrap(), 1);
+        // The audit trail follows the realm that wrote it.
+        let paper_events = paper.recent_audit(50).await.unwrap();
+        assert!(
+            paper_events
+                .iter()
+                .any(|event| event.event_type == "fill.recorded")
+        );
+        let real_events = real.recent_audit(50).await.unwrap();
+        assert!(
+            real_events
+                .iter()
+                .all(|event| event.event_type != "fill.recorded")
+        );
+    }
+
+    /// Market-only repositories (backfill/optimize tools) refuse trading
+    /// operations loudly instead of writing to a junk file.
+    #[tokio::test]
+    async fn market_only_repository_refuses_trading_operations() {
+        let (_dir, repository) = repo_market_only().await;
+        assert!(matches!(
+            repository.positions().await,
+            Err(StorageError::Internal(_))
+        ));
+        assert!(matches!(
+            repository.recent_orders(10).await,
+            Err(StorageError::Internal(_))
+        ));
+        // Market operations work normally.
+        repository
+            .insert_quote(
+                &Symbol::parse("035420").unwrap(),
+                Decimal::from(41_000),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repository.latest_quotes().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trading_db_path_derives_sibling_file() {
+        assert_eq!(
+            trading_db_path("data/lossfunction.db", "real"),
+            "data/lossfunction-trading-real.db"
+        );
+        assert_eq!(
+            trading_db_path("/srv/app/lf.sqlite", "mock"),
+            "/srv/app/lf-trading-mock.sqlite"
+        );
+        assert_eq!(
+            trading_db_path("bare-database", "memory"),
+            "bare-database-trading-memory.db"
+        );
+    }
+
+    /// The a8e7ad0 regression: SQL LIMIT 200 was applied BEFORE the type
+    /// filter, so a judgment event sitting behind 200+ noise rows never
+    /// surfaced and the cursor stalled. Filtering in SQL pages over
+    /// matching events only.
+    #[tokio::test]
+    async fn watch_filter_pages_past_noise_windows() {
+        let (_dir, repository) = repo().await;
+        for _ in 0..300 {
+            repository
+                .record_event(
+                    "position.updated",
+                    "005930",
+                    &serde_json::json!({"quantity": 10}),
+                )
+                .await
+                .unwrap();
+        }
+        repository
+            .record_event(
+                "fill.recorded",
+                "it-1",
+                &serde_json::json!({"symbol": "005930"}),
+            )
+            .await
+            .unwrap();
+
+        let events = repository
+            .audit_since(0, Some(&["fill.recorded".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1, "judgment event behind the noise window");
+        assert_eq!(events[0].event_type, "fill.recorded");
+        // And the cursor advances past it: nothing more matching after.
+        let after = repository
+            .audit_since(events[0].id, Some(&["fill.recorded".to_string()]))
+            .await
+            .unwrap();
+        assert!(after.is_empty());
+    }
+
+    /// Prefix semantics survive the move into SQL: "signal." matches the
+    /// whole family, "signal" matches exactly-or-dotted (never "signalx"),
+    /// and LIKE metacharacters in a term do not widen the match.
+    #[tokio::test]
+    async fn watch_filter_prefix_and_escaping_semantics() {
+        let (_dir, repository) = repo().await;
+        for event_type in [
+            "signal.runtime_started",
+            "signal.order_stalled",
+            "signalx.fake",
+            "we%ird",
+        ] {
+            repository
+                .record_event(event_type, "it", &serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+
+        let family = repository
+            .audit_since(0, Some(&["signal.".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(family.len(), 2, "dotted prefix matches the family");
+        assert!(family.iter().all(|event| event.event_type.starts_with("signal.")));
+
+        let bare = repository
+            .audit_since(0, Some(&["signal".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            bare.len(),
+            2,
+            "bare term is exact-or-dotted, never 'signalx'"
+        );
+
+        let escaped = repository
+            .audit_since(0, Some(&["we%ird".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(escaped.len(), 1, "LIKE metacharacters do not widen");
+        assert_eq!(escaped[0].event_type, "we%ird");
+    }
+
+    /// position.updated fires only when the position actually changed —
+    /// the realtime loop's per-cycle upsert must not flood the audit log.
+    #[tokio::test]
+    async fn position_updated_requires_a_change() {
+        let (_dir, repository) = repo().await;
+        let symbol = Symbol::parse("005930").unwrap();
+        repository
+            .upsert_position(&symbol, 10, Decimal::from(79_000))
+            .await
+            .unwrap();
+        // Same quantity, same average price — no row, no audit.
+        repository
+            .upsert_position(&symbol, 10, Decimal::from(79_000))
+            .await
+            .unwrap();
+        let events = repository.recent_audit(50).await.unwrap();
+        assert_eq!(
+            events.iter().filter(|event| event.event_type == "position.updated").count(),
+            1
+        );
+        // A change does record.
+        repository
+            .upsert_position(&symbol, 11, Decimal::from(79_000))
+            .await
+            .unwrap();
+        let events = repository.recent_audit(50).await.unwrap();
+        assert_eq!(
+            events.iter().filter(|event| event.event_type == "position.updated").count(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1029,7 +1448,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO candles (symbol, timeframe, ts, open, high, low, close, volume)              VALUES ('005930', 'day', 'not-a-timestamp', 100, 100, 100, 100, 1)",
         )
-        .execute(&repository.pool)
+        .execute(&repository.market)
         .await
         .unwrap();
 

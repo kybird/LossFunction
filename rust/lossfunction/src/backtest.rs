@@ -640,7 +640,7 @@ mod tests {
     async fn candles_loader_feeds_engine_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let repository =
-            crate::storage::Repository::open(dir.path().join("bt.db").to_str().unwrap())
+            crate::storage::Repository::open(dir.path().join("bt.db").to_str().unwrap(), Some("test"))
                 .await
                 .unwrap();
         repository.migrate().await.unwrap();
@@ -703,7 +703,7 @@ mod tests {
     async fn insufficient_history_fails_loud_naming_symbol() {
         let dir = tempfile::tempdir().unwrap();
         let repository =
-            crate::storage::Repository::open(dir.path().join("thin.db").to_str().unwrap())
+            crate::storage::Repository::open(dir.path().join("thin.db").to_str().unwrap(), Some("test"))
                 .await
                 .unwrap();
         repository.migrate().await.unwrap();

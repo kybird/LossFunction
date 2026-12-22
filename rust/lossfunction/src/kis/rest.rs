@@ -297,12 +297,23 @@ impl KisRestClient {
 
     /// Fetch held positions, following tr_cont M/F pagination.
     pub async fn fetch_positions(&self) -> Result<Vec<Position>, ApiError> {
+        self.fetch_positions_with_cash()
+            .await
+            .map(|(positions, _)| positions)
+    }
+
+    /// Positions plus the account cash balance (output2 `dnca_tot_amt`,
+    /// 예수금총액 — real-measured 2026-12-21) from one inquire-balance walk.
+    pub async fn fetch_positions_with_cash(
+        &self,
+    ) -> Result<(Vec<Position>, Option<Decimal>), ApiError> {
         let tr_id = if self.environment == "real" {
             "TTTC8434R"
         } else {
             "VTTC8434R"
         };
         let mut rows: Vec<Value> = Vec::new();
+        let mut cash: Option<Decimal> = None;
         let mut fk = String::new();
         let mut nk = String::new();
         let mut tr_cont: Option<String> = None;
@@ -332,6 +343,11 @@ impl KisRestClient {
                 .await?;
             if let Some(page) = body["output1"].as_array() {
                 rows.extend(page.iter().cloned());
+            }
+            if cash.is_none() {
+                cash = body["output2"][0]["dnca_tot_amt"]
+                    .as_str()
+                    .and_then(|value| Decimal::from_str(value).ok());
             }
             match header_cont.as_deref() {
                 Some("M") | Some("F") => {
@@ -366,7 +382,7 @@ impl KisRestClient {
                 average_price: average,
             });
         }
-        Ok(positions)
+        Ok((positions, cash))
     }
 
     /// Latest price snapshot (inquire-price).

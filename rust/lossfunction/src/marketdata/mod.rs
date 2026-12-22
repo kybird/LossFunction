@@ -220,7 +220,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("candles.db");
-        let repository = Repository::open(db.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(db.to_str().unwrap(), Some("test")).await.unwrap();
         repository.migrate().await.unwrap();
 
         let samsung = symbol("005930");
@@ -291,7 +291,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("backfill.db");
-        let repository = Repository::open(db.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(db.to_str().unwrap(), Some("test")).await.unwrap();
         repository.migrate().await.unwrap();
 
         let samsung = symbol("005930");

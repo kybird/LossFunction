@@ -132,7 +132,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_order_announces_once() {
         let dir = tempfile::tempdir().unwrap();
-        let repository = Repository::open(dir.path().join("s1.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("s1.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         repository.migrate().await.unwrap();

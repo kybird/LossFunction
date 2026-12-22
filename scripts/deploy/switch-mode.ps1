@@ -31,6 +31,16 @@ if ($Mode -eq "live" -and -not $ConfirmLive) {
     throw "live 모드는 -ConfirmLive 플래그가 없으면 거부된다 — 실전 주문이 나간다."
 }
 
+if ($Mode -eq "mock") {
+    # 모의 조립은 모의 크레드 세트 없으면 기동 거부된다 — 실전 키는 모의 도메인의
+    # 시세는 통과하고 주문만 EGW02007로 차단되므로(2026-12-21 실측), 컨테이너를
+    # 꺾기 전에 .env에서 먼저 확인한다. 런타임 게이트가 최종 심판이다.
+    $probe = & $ssh -o BatchMode=yes $HostName "grep -cE '^(KIS_MOCK_APP_KEY|KIS_MOCK_APP_SECRET|KIS_MOCK_ACCOUNT_NUMBER)=.+' ~/lossfunction/.env 2>/dev/null"
+    if ($LASTEXITCODE -ne 0 -or [int]$probe -lt 3) {
+        throw "mock 모드는 KIS_MOCK_APP_KEY / KIS_MOCK_APP_SECRET / KIS_MOCK_ACCOUNT_NUMBER 가 .env에 모두 있어야 한다 — 실전 키로 모의 도메인 주문은 EGW02007로 차단된다. KIS 포털 모의투자 서비스에서 키를 발급받아 .env에 추가한 뒤 재시도."
+    }
+}
+
 $env_map = @{
     paper = @{
         TRADING_MODE = "paper"; PAPER_BACKEND = "memory"

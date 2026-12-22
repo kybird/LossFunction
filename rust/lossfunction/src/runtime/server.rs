@@ -24,6 +24,10 @@ use crate::types::Symbol;
 pub struct AppState {
     pub trading_mode: String,
     pub broker: String,
+    /// Storage realm of this assembly (memory|mock|real) — trading state
+    /// and the audit stream are per-realm; watch consumers compare this to
+    /// detect a mode switch (cursor restart).
+    pub realm: String,
     pub database_path: String,
     pub risk: Arc<RiskManager>,
     pub repository: Repository,
@@ -149,6 +153,7 @@ async fn api_watch(
                     "occurred_at": e.occurred_at.to_rfc3339(),
                 })).collect::<Vec<_>>(),
                 "last_id": last_id,
+                "realm": state.realm,
                 "timed_out": events.is_empty(),
             })));
         }
@@ -245,6 +250,8 @@ async fn api_status(State(state): State<SharedState>) -> Json<serde_json::Value>
     Json(json!({
         "trading_mode": state.trading_mode,
         "broker": state.broker,
+        "realm": state.realm,
+        "cash": state.repository.state_get("account_cash").await.ok().flatten(),
         "strategy": state.strategy_label,
         "kill_switch": state.risk.kill_switch_active(),
         "kill_reason": state.risk.kill_reason(),
@@ -262,6 +269,7 @@ async fn api_status(State(state): State<SharedState>) -> Json<serde_json::Value>
         "orders": orders.iter().map(|o| json!({
             "client_order_id": o.client_order_id,
             "symbol": o.symbol,
+            "mode": o.mode,
             "side": o.side,
             "quantity": o.quantity.to_string(),
             "status": o.status,
@@ -1069,12 +1077,13 @@ mod tests {
     use tower::ServiceExt;
 
     async fn state(tmp: &std::path::Path) -> AppState {
-        let repository = Repository::open(tmp.join("server.db").to_str().unwrap())
+        let repository = Repository::open(tmp.join("server.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         AppState {
             trading_mode: "paper".into(),
             broker: "MockBroker".into(),
+            realm: "test".into(),
             database_path: tmp.join("server.db").display().to_string(),
             risk: Arc::new(RiskManager::new(crate::risk::RiskLimits {
                 max_order_notional: rust_decimal::Decimal::from(1_000_000),
@@ -1148,11 +1157,11 @@ mod tests {
         ));
         // Build the same loop realtime.rs tests use: seeded source + paper
         // broker, then prime a live quote through the risk gate's map.
-        let repository = Repository::open(tmp.path().join("loop.db").to_str().unwrap())
+        let repository = Repository::open(tmp.path().join("loop.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         repository.migrate().await.unwrap();
-        let source = Repository::open(tmp.path().join("loop.db").to_str().unwrap())
+        let source = Repository::open(tmp.path().join("loop.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         let symbol = Symbol::parse("005930").unwrap();
@@ -1181,6 +1190,7 @@ mod tests {
             120,
             std::time::Duration::from_millis(0),
             std::time::Duration::ZERO,
+            "paper-realtime",
         )
         .await;
         loop_
@@ -1325,6 +1335,8 @@ mod tests {
             serde_json::from_str(&body_text(response.into_body()).await).unwrap();
         assert_eq!(status["trading_mode"], serde_json::json!("paper"));
         assert_eq!(status["broker"], serde_json::json!("MockBroker"));
+        assert_eq!(status["realm"], serde_json::json!("test"));
+        assert_eq!(status["cash"], serde_json::json!(null)); // set by live grounding
         assert_eq!(status["kill_switch"], serde_json::json!(false));
         assert_eq!(status["kill_reason"], serde_json::json!(null));
         assert_eq!(status["ws"], serde_json::json!(null)); // no WS in paper tests

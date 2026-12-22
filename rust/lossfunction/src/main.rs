@@ -23,7 +23,7 @@ async fn optimize_all_strategies(settings: &Settings, symbols_csv: Option<String
     use lossfunction::strategy_registry;
     use lossfunction::types::Symbol;
 
-    let repository = Repository::open(&settings.database_path)
+    let repository = Repository::open(&settings.database_path, None)
         .await
         .expect("open sqlite database");
     let symbols: Vec<Symbol> = match symbols_csv {
@@ -68,7 +68,7 @@ async fn matrix_per_symbol(settings: &Settings, symbols_csv: Option<String>) {
     use lossfunction::strategy_registry;
     use lossfunction::types::Symbol;
 
-    let repository = Repository::open(&settings.database_path)
+    let repository = Repository::open(&settings.database_path, None)
         .await
         .expect("open sqlite database");
     let symbols: Vec<Symbol> = match symbols_csv {
@@ -157,7 +157,7 @@ async fn backfill_minute_bars(settings: &Settings, days: i64) {
     )
     .expect("valid account number for the chart client");
     let source = KisChartSource::new(rest);
-    let repository = Repository::open(&settings.database_path)
+    let repository = Repository::open(&settings.database_path, None)
         .await
         .expect("open sqlite database");
     repository.migrate().await.expect("run migrations");
@@ -244,7 +244,7 @@ async fn backfill_daily_bars(settings: &Settings, years: i64) {
     )
     .expect("valid account number for the chart client");
     let source = KisChartSource::new(rest);
-    let repository = Repository::open(&settings.database_path)
+    let repository = Repository::open(&settings.database_path, None)
         .await
         .expect("open sqlite database");
     repository.migrate().await.expect("run migrations");
@@ -400,6 +400,9 @@ async fn main() {
             eprintln!("broker assembly refused: {error:?}");
             std::process::exit(2);
         });
+    // Trading state persists per realm (memory/mock/real) — decided by the
+    // assembly, so a mode switch can never surface another mode's positions.
+    let realm = assembled_kind.realm();
     let broker_label = match assembled_kind {
         lossfunction::runtime::assembly::AssembledBroker::Memory => "MockBroker".to_string(),
         lossfunction::runtime::assembly::AssembledBroker::Kis { environment } => format!(
@@ -448,7 +451,7 @@ async fn main() {
         risk.activate_kill_switch("live restart: armed by default — owner releases to trade");
         println!("live mode: kill switch ARMED at boot (owner releases to trade)");
     }
-    let repository = Repository::open(&settings.database_path)
+    let repository = Repository::open(&settings.database_path, Some(realm))
         .await
         .expect("open sqlite database");
 
@@ -485,7 +488,7 @@ async fn main() {
     // the main database is the source.
     let source_path =
         std::env::var("SIM_SOURCE").unwrap_or_else(|_| settings.database_path.clone());
-    let source = Repository::open(&source_path)
+    let source = Repository::open(&source_path, None)
         .await
         .expect("open simulation source database");
     source.migrate().await.expect("migrate simulation source");
@@ -501,7 +504,7 @@ async fn main() {
         let sim = SimLoop::new(
             mock,
             Arc::clone(&risk),
-            demo_repository(&settings).await,
+            repository.clone(),
             source.clone(),
             settings.watchlist.clone(),
             &sim_strategy,
@@ -595,23 +598,28 @@ async fn main() {
         }
         let strategy_key =
             std::env::var("REALTIME_STRATEGY").unwrap_or_else(|_| "sma-cross".to_string());
+        let mode_label = format!("{}-realtime", settings.trading_mode.to_string());
         let realtime = RealtimeLoop::new(
             Arc::clone(&broker),
             mock_handle.clone(),
             Arc::clone(&risk),
-            demo_repository(&settings).await,
+            repository.clone(),
             repository.clone(),
             settings.watchlist.clone(),
             &strategy_key,
             settings.history_window_bars,
             std::time::Duration::from_millis(500),
             fill_poll_interval,
+            &mode_label,
         )
         .await;
         let label = realtime.strategy_label();
         let is_live = settings.trading_mode == lossfunction::config::TradingMode::Live;
         let mut realtime = realtime;
-        realtime.restore_persistent_state(is_live).await;
+        if let Err(reason) = realtime.restore_persistent_state(is_live).await {
+            eprintln!("live boot grounding failed: {reason}");
+            std::process::exit(2);
+        }
         // Shared with the HTTP layer so /control/order (hermes) submits
         // through the same risk-gated loop — ticks and manual orders
         // serialize on one mutex.
@@ -637,7 +645,7 @@ async fn main() {
         let demo = DemoLoop::new(
             mock,
             Arc::clone(&risk),
-            demo_repository(&settings).await,
+            repository.clone(),
             7,
             settings.watchlist.clone(),
         );
@@ -652,6 +660,7 @@ async fn main() {
     let state: SharedState = Arc::new(AppState {
         trading_mode: settings.trading_mode.to_string(),
         broker: broker_label.clone(),
+        realm: realm.to_string(),
         database_path: settings.database_path.clone(),
         risk: Arc::clone(&risk),
         repository: repository.clone(),
@@ -691,6 +700,7 @@ async fn main() {
                 &serde_json::json!({
                     "mode": settings.trading_mode.to_string(),
                     "broker": state.broker,
+                    "realm": state.realm,
                     "halted_at_boot": state.risk.kill_switch_active(),
                 }),
             )
@@ -726,8 +736,8 @@ async fn main() {
         .await
         .expect("bind health port");
     println!(
-        "runtime starting: mode={} broker={} http=0.0.0.0:{port} (/, /healthz, controls)",
-        settings.trading_mode, broker_label
+        "runtime starting: mode={} broker={} realm={} http=0.0.0.0:{port} (/, /healthz, controls)",
+        settings.trading_mode, broker_label, realm
     );
     axum::serve(listener, app).await.expect("http server");
 }
@@ -740,12 +750,6 @@ fn demo_enabled() -> bool {
             .as_str(),
         "1" | "true" | "yes"
     )
-}
-
-async fn demo_repository(settings: &Settings) -> Repository {
-    Repository::open(&settings.database_path)
-        .await
-        .expect("open demo sqlite database")
 }
 
 async fn sim_run(mut sim: SimLoop) {

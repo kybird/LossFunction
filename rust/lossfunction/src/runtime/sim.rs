@@ -225,7 +225,7 @@ mod tests {
     }
 
     async fn sim(path: &std::path::Path) -> SimLoop {
-        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         repository.migrate().await.unwrap();
         let symbol = Symbol::parse("005930").unwrap();
         // Oscillating real-style series: rises, dips, rises — golden cross

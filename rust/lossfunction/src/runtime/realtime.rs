@@ -31,6 +31,9 @@ pub struct RealtimeLoop {
     /// fill against; venue brokers price at the venue and stay None.
     mock_feed: Option<Arc<MockBroker>>,
     repository: Repository,
+    /// orders.mode label for strategy orders — the actual trading mode
+    /// ("live-realtime"|"paper-realtime"), passed by the assembler.
+    mode_label: String,
     cycle_interval: Duration,
     next_cycle: Instant,
     /// Venue fills arrive asynchronously (KIS) — poll open orders no faster
@@ -63,6 +66,7 @@ impl RealtimeLoop {
         history_window: usize,
         cycle_interval: Duration,
         fill_poll_interval: Duration,
+        mode_label: &str,
     ) -> Self {
         let strategy = strategy_registry::build(strategy_key, &symbols, 10)
             .expect("realtime loop requires a registered strategy key");
@@ -89,6 +93,7 @@ impl RealtimeLoop {
             broker,
             mock_feed,
             repository,
+            mode_label: mode_label.to_string(),
             cycle_interval,
             next_cycle: Instant::now(),
             fill_poll_interval,
@@ -187,7 +192,7 @@ impl RealtimeLoop {
         let broker_ids = self.runtime.open_local_orders().clone();
         for (order, rationale) in &submitted {
             self.repository
-                .create_order(order, "paper-realtime", rationale)
+                .create_order(order, &self.mode_label, rationale)
                 .await?;
             self.persisted_status
                 .insert(order.client_order_id().to_string(), OrderStatus::Submitted);
@@ -272,51 +277,19 @@ impl RealtimeLoop {
         }))
     }
 
-    /// Boot-time state restore. In live mode: mark (or read) the live
-    /// epoch, replay the epoch's own fills into the portfolio (paper-era
-    /// ghosts excluded by the timestamp), and re-attach open orders so
-    /// polling/cancels resume. Paper keeps the fresh-start behavior.
-    pub async fn restore_persistent_state(&mut self, live: bool) {
+    /// Boot-time state restore. In live mode the venue account is the
+    /// source of truth: the portfolio AND the positions table are replaced
+    /// with an account snapshot (with bounded retries — a live boot that
+    /// cannot ground on the account refuses to run), then open orders are
+    /// re-attached so polling/cancels resume. Fill replay is gone on
+    /// purpose: a fresh snapshot already reflects everything the epoch's
+    /// fills led to, replaying them on top would double-count. Paper keeps
+    /// the fresh-start behavior.
+    pub async fn restore_persistent_state(&mut self, live: bool) -> Result<(), String> {
         if !live {
-            return;
+            return Ok(());
         }
-        let epoch = match self.repository.state_get("live_epoch").await {
-            Ok(Some(value)) => value,
-            _ => {
-                let now = chrono::Utc::now().to_rfc3339();
-                let _ = self.repository.state_set("live_epoch", &now).await;
-                println!("live epoch marked: {now}");
-                now
-            }
-        };
-        let fills = self
-            .repository
-            .fills_since(&epoch)
-            .await
-            .unwrap_or_default();
-        let mut replayed = 0usize;
-        for (symbol, side, quantity, price) in fills {
-            let symbol = match Symbol::parse(symbol.clone()) {
-                Ok(symbol) => symbol,
-                Err(_) => continue,
-            };
-            let side = match side.as_str() {
-                "buy" => crate::types::OrderSide::Buy,
-                "sell" => crate::types::OrderSide::Sell,
-                _ => continue,
-            };
-            self.runtime.replay_fill(crate::domain::portfolio::Fill {
-                client_order_id: "restore".to_string(),
-                symbol,
-                side,
-                quantity,
-                price: crate::types::Price::from_i128_with_scale(price as i128, 4),
-            });
-            replayed += 1;
-        }
-        if replayed > 0 {
-            println!("live restore: {replayed} own fill(s) replayed into the portfolio");
-        }
+        self.ground_on_account(3, Duration::from_secs(2)).await?;
         let open = self.repository.load_open_orders().await.unwrap_or_default();
         for (client_id, broker_id, status, _created_at) in open {
             let status = match status.as_str() {
@@ -328,6 +301,53 @@ impl RealtimeLoop {
                 .restore_open_order(&client_id, &broker_id, status);
             println!("live restore: open order {client_id} re-attached ({status})");
         }
+        Ok(())
+    }
+
+    /// Snapshot-ground the in-memory portfolio, the positions table, and
+    /// the cash marker on the venue account. `attempts` failures in a row
+    /// return Err — the caller (main) turns that into a boot refusal.
+    async fn ground_on_account(
+        &mut self,
+        attempts: usize,
+        retry_delay: Duration,
+    ) -> Result<(), String> {
+        let mut last_error = String::new();
+        for attempt in 1..=attempts {
+            match self.broker.account_snapshot().await {
+                Ok((positions, cash)) => {
+                    self.runtime.ground_portfolio(&positions);
+                    self.repository
+                        .replace_positions(&positions, cash)
+                        .await
+                        .map_err(|error| format!("persisting account snapshot: {error}"))?;
+                    let _ = self.repository.state_set(
+                        "account_cash",
+                        &cash.map(|value| value.to_string()).unwrap_or_default(),
+                    ).await;
+                    println!(
+                        "live boot grounded on account: {} position(s), cash {}",
+                        positions.len(),
+                        cash.map(|value| value.round_dp(0).to_string())
+                            .unwrap_or_else(|| "n/a".to_string())
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    last_error = error.to_string();
+                    if attempt < attempts {
+                        println!(
+                            "account snapshot failed (attempt {attempt}/{attempts}): {last_error} — retrying"
+                        );
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "account snapshot failed after {attempts} attempts: {last_error} — \
+             refusing to trade on an unknown portfolio state"
+        ))
     }
 
     /// One externally-initiated order (hermes `/control/order`) through the
@@ -458,7 +478,6 @@ mod tests {
     use super::*;
     use crate::risk::{RiskLimits, RiskManager as CoreRiskManager};
     use chrono::TimeZone;
-    use chrono::Utc;
     use rust_decimal::Decimal;
 
     fn risk() -> Arc<CoreRiskManager> {
@@ -535,14 +554,15 @@ mod tests {
             120,
             Duration::from_millis(0),
             Duration::ZERO,
+            "paper-realtime",
         )
         .await
     }
 
     async fn loop_with(path: &std::path::Path, cycle_interval: Duration) -> RealtimeLoop {
-        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         repository.migrate().await.unwrap();
-        let source = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let source = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         source.migrate().await.unwrap();
         seed_source(&source).await;
         let symbols = vec![Symbol::parse("005930").unwrap()];
@@ -558,6 +578,7 @@ mod tests {
             120,
             cycle_interval,
             Duration::ZERO,
+            "paper-realtime",
         )
         .await
     }
@@ -606,6 +627,9 @@ mod tests {
         let orders = realtime.repository.recent_orders(10).await.unwrap();
         assert!(!orders.is_empty());
         assert!(orders.iter().any(|o| o.status == "filled"));
+        // Strategy order rows carry the loop's actual mode label — the
+        // assembler passes it ("paper-realtime" here, "live-realtime" live).
+        assert!(orders.iter().all(|o| o.mode == "paper-realtime"));
     }
 
     /// Throttle: two ticks inside one interval persist one quote row for the
@@ -674,11 +698,11 @@ mod tests {
     #[tokio::test]
     async fn async_venue_fill_lands_on_later_poll() {
         let dir = tempfile::tempdir().unwrap();
-        let repository = Repository::open(dir.path().join("v.db").to_str().unwrap())
+        let repository = Repository::open(dir.path().join("v.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         repository.migrate().await.unwrap();
-        let source = Repository::open(dir.path().join("v.db").to_str().unwrap())
+        let source = Repository::open(dir.path().join("v.db").to_str().unwrap(), Some("test"))
             .await
             .unwrap();
         source.migrate().await.unwrap();
@@ -701,6 +725,7 @@ mod tests {
             120,
             Duration::from_millis(0),
             Duration::ZERO,
+            "paper-realtime",
         )
         .await;
 
@@ -725,6 +750,9 @@ mod tests {
         assert!(!fills.is_empty(), "async fill must land on the later poll");
         let orders = realtime.repository.recent_orders(10).await.unwrap();
         assert!(orders.iter().any(|o| o.status == "filled"));
+        // Strategy order rows carry the loop's actual mode label — the
+        // assembler passes it ("paper-realtime" here, "live-realtime" live).
+        assert!(orders.iter().all(|o| o.mode == "paper-realtime"));
     }
 
     // --- submit_manual (hermes /control/order) ---
@@ -801,70 +829,173 @@ mod tests {
         assert!(error.contains("position_quantity_exceeded"), "got: {error}");
     }
 
-    // --- restore_persistent_state (live restart preservation) ---
+    // --- restore_persistent_state (live boot grounding) ---
 
-    /// Own live-era fills replay into the portfolio; paper-era ghosts
-    /// (before the epoch marker) are excluded.
+    /// Fixed-account test venue: reports what it was given, or fails.
+    struct StubVenue {
+        positions: Vec<crate::broker::Position>,
+        cash: Option<Decimal>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::broker::Broker for StubVenue {
+        async fn submit_order(
+            &self,
+            _request: &crate::broker::OrderRequest,
+        ) -> Result<crate::broker::OrderAck, crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::Internal("stub venue".into()))
+        }
+        async fn cancel_order(&self, _id: &str) -> Result<(), crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::Internal("stub venue".into()))
+        }
+        async fn execution_report(
+            &self,
+            _id: &str,
+        ) -> Result<crate::broker::ExecutionReport, crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::Internal("stub venue".into()))
+        }
+        async fn positions(
+            &self,
+        ) -> Result<Vec<crate::broker::Position>, crate::broker::BrokerError> {
+            Ok(self.positions.clone())
+        }
+        async fn account_snapshot(
+            &self,
+        ) -> Result<(Vec<crate::broker::Position>, Option<Decimal>), crate::broker::BrokerError>
+        {
+            if self.fail {
+                return Err(crate::broker::BrokerError::Internal("venue unreachable".into()));
+            }
+            Ok((self.positions.clone(), self.cash))
+        }
+        async fn quote(
+            &self,
+            _symbol: &Symbol,
+        ) -> Result<crate::types::Quote, crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::Internal("stub venue".into()))
+        }
+    }
+
+    async fn grounded_loop(
+        path: &std::path::Path,
+        venue: Arc<StubVenue>,
+    ) -> (Repository, RealtimeLoop) {
+        let repository = Repository::open(path.to_str().unwrap(), Some("real"))
+            .await
+            .unwrap();
+        repository.migrate().await.unwrap();
+        let source = Repository::open(path.to_str().unwrap(), Some("real"))
+            .await
+            .unwrap();
+        let realtime = RealtimeLoop::new(
+            venue as Arc<dyn crate::broker::Broker>,
+            None,
+            risk(),
+            repository.clone(),
+            source,
+            vec![Symbol::parse("005930").unwrap()],
+            "sma-cross",
+            120,
+            Duration::from_millis(0),
+            Duration::ZERO,
+            "live-realtime",
+        )
+        .await;
+        (repository, realtime)
+    }
+
+    /// Live boot grounds on the venue account snapshot: portfolio AND
+    /// positions table are REPLACED (paper-era ghosts in the realm trading
+    /// DB disappear), cash is recorded for /api/status, and the grounding
+    /// is announced on the audit stream (default watch filter: signal.*).
     #[tokio::test]
-    async fn live_restore_replays_only_epoch_fills() {
+    async fn live_restore_grounds_on_account_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r1.db");
-        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
-        repository.migrate().await.unwrap();
-        // Paper-era ghost fill — must NOT count.
-        seed_order_row(&repository, "paper-1", 10).await;
+        // A ghost paper-era row sitting in the realm trading DB.
+        let ghost_only = Arc::new(StubVenue {
+            positions: vec![],
+            cash: None,
+            fail: false,
+        });
+        let (repository, _realtime) = grounded_loop(&path, ghost_only).await;
         repository
-            .record_fill(
-                "paper-1",
-                &Symbol::parse("005930").unwrap(),
-                crate::types::OrderSide::Buy,
-                10,
-                Decimal::from(1_000_000),
-                chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 20, 0, 0, 0).unwrap(),
-            )
-            .await
-            .unwrap();
-        // Mark the epoch AFTER the ghost.
-        repository
-            .state_set("live_epoch", "2026-12-21T04:00:00Z")
+            .upsert_position(&Symbol::parse("100790").unwrap(), 10, Decimal::from(22_350))
             .await
             .unwrap();
 
-        let source = Repository::open(path.to_str().unwrap()).await.unwrap();
-        let mut realtime = loop_with_source(repository, source).await;
-        // The replay reads fills_since from the SAME repository the loop
-        // owns; record_fill's occurred_at is now() (after the epoch), so a
-        // live-era fill lands on restore.
-        seed_order_row(&realtime.repository, "live-1", 2).await;
+        let venue = Arc::new(StubVenue {
+            positions: vec![crate::broker::Position {
+                symbol: Symbol::parse("005930").unwrap(),
+                quantity: 7,
+                average_price: Decimal::from(79_000),
+            }],
+            cash: Some(Decimal::from(1_234_567)),
+            fail: false,
+        });
+        let (repository, mut realtime) = grounded_loop(&path, venue).await;
         realtime
-            .repository
-            .record_fill(
-                "live-1",
-                &Symbol::parse("005930").unwrap(),
-                crate::types::OrderSide::Buy,
-                2,
-                Decimal::from(180),
-                Utc::now(),
-            )
+            .restore_persistent_state(true)
             .await
-            .unwrap();
+            .expect("grounding succeeds");
 
-        realtime.restore_persistent_state(true).await;
         let snapshot = realtime.runtime().snapshot();
-        let position = snapshot.positions.get(&Symbol::parse("005930").unwrap());
-        // 2 shares at 180,000 (scaled 1.8M with scale 4 -> Decimal 180000.0000).
-        let quantity = position.map(|p| p.quantity).unwrap_or(0);
-        let average = position.map(|p| p.average_price).unwrap_or_default();
-        assert_eq!(quantity, 2, "own live-era fill replayed");
-        assert_eq!(average, Decimal::from_i128_with_scale(1_800_000, 4));
+        let position = snapshot
+            .positions
+            .get(&Symbol::parse("005930").unwrap())
+            .expect("venue position grounded");
+        assert_eq!(position.quantity, 7);
+        assert_eq!(position.average_price, Decimal::from(79_000));
+
+        // Ghost is gone from the table — the account replaced it.
+        let stored = repository.positions().await.unwrap();
+        assert_eq!(stored.len(), 1, "ghost rows replaced by the snapshot");
+        assert_eq!(stored[0].symbol, "005930");
+
+        // Cash recorded for /api/status.
+        assert_eq!(
+            repository.state_get("account_cash").await.unwrap().as_deref(),
+            Some("1234567")
+        );
+        // Grounding announced on the audit stream.
+        let events = repository.recent_audit(10).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "signal.live_grounded")
+        );
+    }
+
+    /// A venue that stays unreachable refuses the boot after bounded
+    /// retries — never trade on an unknown portfolio state.
+    #[tokio::test]
+    async fn live_restore_refuses_when_account_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let venue = Arc::new(StubVenue {
+            positions: vec![],
+            cash: None,
+            fail: true,
+        });
+        let (_repository, mut realtime) = grounded_loop(&dir.path().join("r2.db"), venue).await;
+        let error = realtime
+            .ground_on_account(2, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("refusing to trade"), "got: {error}");
+        // And the full restore path propagates the refusal.
+        assert!(realtime.restore_persistent_state(true).await.is_err());
     }
 
     /// Paper mode restores nothing.
     #[tokio::test]
     async fn paper_restore_is_noop() {
         let dir = tempfile::tempdir().unwrap();
-        let mut realtime = manual_loop(&dir.path().join("r2.db")).await;
-        realtime.restore_persistent_state(false).await;
+        let mut realtime = manual_loop(&dir.path().join("r3.db")).await;
+        realtime
+            .restore_persistent_state(false)
+            .await
+            .expect("paper restore is a no-op");
         assert!(realtime.runtime().snapshot().positions.is_empty());
     }
 
@@ -874,13 +1005,13 @@ mod tests {
     async fn open_order_row_restores_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r3.db");
-        let repository = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let repository = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         repository.migrate().await.unwrap();
         repository
             .state_set("live_epoch", "2026-12-21T04:00:00Z")
             .await
             .unwrap();
-        let source = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let source = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         let mut realtime = loop_with_source(repository, source).await;
         realtime.on_quote(tick(1, 1_100)).await;
 
@@ -892,10 +1023,10 @@ mod tests {
         assert_eq!(open.len(), 1, "submitted order persisted as open");
 
         // "Restart": fresh loop over the same DB — the open order comes back.
-        let repository2 = Repository::open(path.to_str().unwrap()).await.unwrap();
-        let source2 = Repository::open(path.to_str().unwrap()).await.unwrap();
+        let repository2 = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
+        let source2 = Repository::open(path.to_str().unwrap(), Some("test")).await.unwrap();
         let mut restarted = loop_with_source(repository2, source2).await;
-        restarted.restore_persistent_state(true).await;
+        restarted.restore_persistent_state(true).await.unwrap();
         assert!(
             restarted.runtime().open_local_orders().contains_key(&id),
             "open order re-attached after restart"

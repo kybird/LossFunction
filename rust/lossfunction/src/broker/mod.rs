@@ -91,6 +91,14 @@ pub trait Broker: Send + Sync {
     /// Positions currently held at the venue.
     async fn positions(&self) -> Result<Vec<Position>, BrokerError>;
 
+    /// Account snapshot for boot grounding: positions plus the venue's cash
+    /// balance when it reports one (None where cash is not a concept, e.g.
+    /// the in-process mock). One call so live boot grounds both from the
+    /// same response.
+    async fn account_snapshot(&self) -> Result<(Vec<Position>, Option<Price>), BrokerError> {
+        Ok((self.positions().await?, None))
+    }
+
     /// Recent quote snapshot for one symbol.
     async fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError>;
 }

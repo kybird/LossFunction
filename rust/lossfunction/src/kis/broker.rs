@@ -6,7 +6,7 @@
 
 use crate::broker::{Broker, BrokerError, ExecutionReport, OrderAck, OrderRequest, Position};
 use crate::kis::rest::KisRestClient;
-use crate::types::{OrderType, Quote, Symbol};
+use crate::types::{OrderType, Price, Quote, Symbol};
 
 /// Broker adapter over the KIS REST client.
 pub struct KisBroker {
@@ -82,6 +82,16 @@ impl Broker for KisBroker {
 
     async fn positions(&self) -> Result<Vec<Position>, BrokerError> {
         self.rest.fetch_positions().await.map_err(BrokerError::from)
+    }
+
+    async fn account_snapshot(&self) -> Result<(Vec<Position>, Option<Price>), BrokerError> {
+        let (positions, cash) = self
+            .rest
+            .fetch_positions_with_cash()
+            .await
+            .map_err(BrokerError::from)?;
+        // Price is a Decimal alias — the parsed 예수금총액 is already one.
+        Ok((positions, cash))
     }
 
     async fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError> {
