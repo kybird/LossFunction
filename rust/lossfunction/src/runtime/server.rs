@@ -175,7 +175,7 @@ async fn api_help() -> Json<serde_json::Value> {
             },
             {
                 "method": "GET", "path": "/api/status",
-                "description": "전체 상태 스냅샷 — 모드·브로커·realm(저장 영역 memory|mock|real)·cash(라이브에서만: 실계좌 예수금, 부트 그라운딩 시점 값)·전략·킬스위치·WS liveness(원시 epoch ms)·포지션·최근 주문/체결(orders[].mode = 생성 라벨)·잡 상태. live 포지션은 실계좌 잔고 스냅샷(부트마다 재동기화)이지 로컬 누적이 아니다."
+                "description": "전체 상태 스냅샷 — 모드·브로커·realm(저장 영역 memory|mock|real)·cash(라이브에서만: 실계좌 예수금, 부트 그라운딩 시점 값)·account(라이브에서만: 실계좌 전체 보유 스냅샷, 표시 전용)·전략·킬스위치·WS liveness(원시 epoch ms)·포지션·최근 주문/체결(orders[].mode = 생성 라벨)·잡 상태. positions는 소유 장부다 — 이 런타임이 스스로 확보한 수량만 담고, 매도 가능 표면도 여기로 한정된다. 오너의 수동 보유는 account 쪽에만 나타난다(매도되지 않는다)."
             },
             {
                 "method": "POST", "path": "/control/order",
@@ -253,6 +253,13 @@ async fn api_status(State(state): State<SharedState>) -> Json<serde_json::Value>
         "broker": state.broker,
         "realm": state.realm,
         "cash": state.repository.state_get("account_cash").await.ok().flatten(),
+        "account": state
+            .repository
+            .state_get("account_positions")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()),
         "strategy": state.strategy_label,
         "kill_switch": state.risk.kill_switch_active(),
         "kill_reason": state.risk.kill_reason(),
@@ -1338,6 +1345,7 @@ mod tests {
         assert_eq!(status["broker"], serde_json::json!("MockBroker"));
         assert_eq!(status["realm"], serde_json::json!("test"));
         assert_eq!(status["cash"], serde_json::json!(null)); // set by live grounding
+        assert_eq!(status["account"], serde_json::json!(null)); // whole-account snapshot, live only
         assert_eq!(status["kill_switch"], serde_json::json!(false));
         assert_eq!(status["kill_reason"], serde_json::json!(null));
         assert_eq!(status["ws"], serde_json::json!(null)); // no WS in paper tests

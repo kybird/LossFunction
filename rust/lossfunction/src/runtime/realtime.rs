@@ -304,9 +304,14 @@ impl RealtimeLoop {
         Ok(())
     }
 
-    /// Snapshot-ground the in-memory portfolio, the positions table, and
-    /// the cash marker on the venue account. `attempts` failures in a row
-    /// return Err — the caller (main) turns that into a boot refusal.
+    /// Ground live state with ownership separation (sub-portfolio, account
+    /// not separated from the owner's manual trading): the venue account
+    /// snapshot is DISPLAY + verification truth — stored for /api/status —
+    /// while the strategy portfolio grounds on the LEDGER (the realm
+    /// positions table: quantities this runtime itself acquired, persisted
+    /// across restarts). Owner-held shares never enter the sellable view.
+    /// `attempts` snapshot failures in a row return Err — the caller (main)
+    /// turns that into a boot refusal.
     async fn ground_on_account(
         &mut self,
         attempts: usize,
@@ -315,19 +320,115 @@ impl RealtimeLoop {
         let mut last_error = String::new();
         for attempt in 1..=attempts {
             match self.broker.account_snapshot().await {
-                Ok((positions, cash)) => {
-                    self.runtime.ground_portfolio(&positions);
-                    self.repository
-                        .replace_positions(&positions, cash)
+                Ok((account, cash)) => {
+                    let mut clamped = 0usize;
+                    let held_by_symbol: HashMap<String, i64> = account
+                        .iter()
+                        .map(|position| (position.symbol.as_str().to_string(), position.quantity))
+                        .collect();
+                    // Ownership clamp: the owner may have manually sold shares
+                    // the ledger still claims — never own more than the
+                    // account holds, and surface the conflict as a signal.
+                    let ledger = self
+                        .repository
+                        .positions()
                         .await
-                        .map_err(|error| format!("persisting account snapshot: {error}"))?;
-                    let _ = self.repository.state_set(
-                        "account_cash",
-                        &cash.map(|value| value.to_string()).unwrap_or_default(),
-                    ).await;
+                        .map_err(|error| format!("loading position ledger: {error}"))?;
+                    for stored in &ledger {
+                        let held = held_by_symbol.get(&stored.symbol).copied().unwrap_or(0);
+                        if stored.quantity > held {
+                            let symbol = Symbol::parse(stored.symbol.clone())
+                                .map_err(|_| format!("ledger symbol {}", stored.symbol))?;
+                            if held == 0 {
+                                self.repository
+                                    .remove_position(&symbol)
+                                    .await
+                                    .map_err(|error| format!("clamping ledger row: {error}"))?;
+                            } else {
+                                self.repository
+                                    .upsert_position(&symbol, held, stored.average_price)
+                                    .await
+                                    .map_err(|error| format!("clamping ledger row: {error}"))?;
+                            }
+                            let _ = self
+                                .repository
+                                .record_event(
+                                    "signal.owned_clamped",
+                                    symbol.as_str(),
+                                    &serde_json::json!({
+                                        "ledger_quantity": stored.quantity,
+                                        "account_quantity": held,
+                                    }),
+                                )
+                                .await;
+                            println!(
+                                "ownership clamped: {} ledger {} -> account {}",
+                                symbol.as_str(),
+                                stored.quantity,
+                                held
+                            );
+                            clamped += 1;
+                        }
+                    }
+                    let ledger = if clamped > 0 {
+                        self.repository
+                            .positions()
+                            .await
+                            .map_err(|error| format!("reloading position ledger: {error}"))?
+                    } else {
+                        ledger
+                    };
+                    let ledger_positions: Vec<crate::broker::Position> = ledger
+                        .into_iter()
+                        .filter_map(|stored| {
+                            Symbol::parse(stored.symbol.clone()).ok().map(|symbol| {
+                                crate::broker::Position {
+                                    symbol,
+                                    quantity: stored.quantity,
+                                    average_price: stored.average_price,
+                                }
+                            })
+                        })
+                        .collect();
+                    let ledger_count = ledger_positions.len();
+                    self.runtime.ground_portfolio(&ledger_positions);
+                    // Display truth: the whole account snapshot + cash.
+                    let account_json = serde_json::json!({
+                        "as_of": chrono::Utc::now().to_rfc3339(),
+                        "positions": account.iter().map(|position| serde_json::json!({
+                            "symbol": position.symbol.as_str(),
+                            "quantity": position.quantity,
+                            "average_price": position.average_price.to_string(),
+                        })).collect::<Vec<_>>(),
+                    });
+                    let _ = self
+                        .repository
+                        .state_set("account_positions", &account_json.to_string())
+                        .await;
+                    let _ = self
+                        .repository
+                        .state_set(
+                            "account_cash",
+                            &cash.map(|value| value.to_string()).unwrap_or_default(),
+                        )
+                        .await;
+                    let _ = self
+                        .repository
+                        .record_event(
+                            "signal.live_grounded",
+                            "restore",
+                            &serde_json::json!({
+                                "ledger_positions": ledger_count,
+                                "account_positions": account.len(),
+                                "clamped": clamped,
+                                "cash": cash.map(|value| value.to_string()),
+                            }),
+                        )
+                        .await;
                     println!(
-                        "live boot grounded on account: {} position(s), cash {}",
-                        positions.len(),
+                        "live boot grounded: ledger {} position(s) (account {} — display only), cash {}",
+                        ledger_count,
+                        account.len(),
                         cash.map(|value| value.round_dp(0).to_string())
                             .unwrap_or_else(|| "n/a".to_string())
                     );
@@ -905,33 +1006,119 @@ mod tests {
         (repository, realtime)
     }
 
-    /// Live boot grounds on the venue account snapshot: portfolio AND
-    /// positions table are REPLACED (paper-era ghosts in the realm trading
-    /// DB disappear), cash is recorded for /api/status, and the grounding
-    /// is announced on the audit stream (default watch filter: signal.*).
+    /// Live boot grounds on the LEDGER (what this runtime acquired), never
+    /// on the account snapshot: owner-held shares stay out of the sellable
+    /// view, the account is display-only truth, and the grounding is
+    /// announced on the audit stream (default watch filter: signal.*).
     #[tokio::test]
-    async fn live_restore_grounds_on_account_snapshot() {
+    async fn live_restore_grounds_on_ledger_not_account() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r1.db");
-        // A ghost paper-era row sitting in the realm trading DB.
-        let ghost_only = Arc::new(StubVenue {
-            positions: vec![],
+        let venue = Arc::new(StubVenue {
+            positions: vec![
+                crate::broker::Position {
+                    symbol: Symbol::parse("005930").unwrap(),
+                    quantity: 235,
+                    average_price: Decimal::from(1_812_000),
+                },
+                crate::broker::Position {
+                    symbol: Symbol::parse("100790").unwrap(),
+                    quantity: 10,
+                    average_price: Decimal::from(22_350),
+                },
+            ],
+            cash: Some(Decimal::from(1_434_948)),
+            fail: false,
+        });
+        // Fresh ledger: the strategy starts flat even though the account
+        // holds plenty — it must not be able to sell the owner's shares.
+        let (repository, mut realtime) = grounded_loop(&path, venue.clone()).await;
+        realtime
+            .restore_persistent_state(true)
+            .await
+            .expect("grounding succeeds");
+        assert!(
+            realtime.runtime().snapshot().positions.is_empty(),
+            "empty ledger grounds flat despite account holdings"
+        );
+
+        // The account snapshot is display truth, stored separately.
+        let account = repository
+            .state_get("account_positions")
+            .await
+            .unwrap()
+            .expect("account snapshot stored");
+        assert!(account.contains("005930"));
+        assert!(account.contains("100790"));
+        assert_eq!(
+            repository.state_get("account_cash").await.unwrap().as_deref(),
+            Some("1434948")
+        );
+
+        // A ledger the runtime earned persists through restarts: only its
+        // own quantities enter the portfolio — 2 of the account's 235.
+        repository
+            .upsert_position(&Symbol::parse("005930").unwrap(), 2, Decimal::from(1_800_000))
+            .await
+            .unwrap();
+        let (repository, mut realtime) = grounded_loop(&path, venue).await;
+        realtime
+            .restore_persistent_state(true)
+            .await
+            .expect("grounding succeeds");
+        let snapshot = realtime.runtime().snapshot();
+        let position = snapshot
+            .positions
+            .get(&Symbol::parse("005930").unwrap())
+            .expect("ledger position grounded");
+        assert_eq!(position.quantity, 2, "strategy owns its ledger, not the account");
+        assert_eq!(position.average_price, Decimal::from(1_800_000));
+        let stored = repository.positions().await.unwrap();
+        assert_eq!(stored.len(), 1, "account holdings never join the ledger");
+        assert_eq!(stored[0].symbol, "005930");
+        let events = repository.recent_audit(20).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "signal.live_grounded")
+        );
+    }
+
+    /// The owner may manually sell shares the ledger still claims: boot
+    /// clamps the ledger down to what the account actually holds (removed
+    /// entirely at zero) and surfaces the conflict as a signal.
+    #[tokio::test]
+    async fn ownership_clamps_to_account_on_manual_sells() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r2.db");
+        // Ledger claims 5 of 005930 and 5 of 100790; the owner sold 2 of
+        // the former and all of the latter by hand.
+        let setup = Arc::new(StubVenue {
+            positions: vec![crate::broker::Position {
+                symbol: Symbol::parse("005930").unwrap(),
+                quantity: 5,
+                average_price: Decimal::from(1_800_000),
+            }],
             cash: None,
             fail: false,
         });
-        let (repository, _realtime) = grounded_loop(&path, ghost_only).await;
+        let (repository, _realtime) = grounded_loop(&path, setup).await;
         repository
-            .upsert_position(&Symbol::parse("100790").unwrap(), 10, Decimal::from(22_350))
+            .upsert_position(&Symbol::parse("005930").unwrap(), 5, Decimal::from(1_800_000))
+            .await
+            .unwrap();
+        repository
+            .upsert_position(&Symbol::parse("100790").unwrap(), 5, Decimal::from(22_350))
             .await
             .unwrap();
 
         let venue = Arc::new(StubVenue {
             positions: vec![crate::broker::Position {
                 symbol: Symbol::parse("005930").unwrap(),
-                quantity: 7,
-                average_price: Decimal::from(79_000),
+                quantity: 3,
+                average_price: Decimal::from(1_800_000),
             }],
-            cash: Some(Decimal::from(1_234_567)),
+            cash: None,
             fail: false,
         });
         let (repository, mut realtime) = grounded_loop(&path, venue).await;
@@ -940,31 +1127,26 @@ mod tests {
             .await
             .expect("grounding succeeds");
 
-        let snapshot = realtime.runtime().snapshot();
-        let position = snapshot
-            .positions
-            .get(&Symbol::parse("005930").unwrap())
-            .expect("venue position grounded");
-        assert_eq!(position.quantity, 7);
-        assert_eq!(position.average_price, Decimal::from(79_000));
-
-        // Ghost is gone from the table — the account replaced it.
         let stored = repository.positions().await.unwrap();
-        assert_eq!(stored.len(), 1, "ghost rows replaced by the snapshot");
+        assert_eq!(stored.len(), 1, "zero-quantity row removed, survivor clamped");
         assert_eq!(stored[0].symbol, "005930");
-
-        // Cash recorded for /api/status.
+        assert_eq!(stored[0].quantity, 3);
         assert_eq!(
-            repository.state_get("account_cash").await.unwrap().as_deref(),
-            Some("1234567")
+            realtime
+                .runtime()
+                .snapshot()
+                .positions
+                .get(&Symbol::parse("005930").unwrap())
+                .unwrap()
+                .quantity,
+            3
         );
-        // Grounding announced on the audit stream.
-        let events = repository.recent_audit(10).await.unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|event| event.event_type == "signal.live_grounded")
-        );
+        let events = repository.recent_audit(20).await.unwrap();
+        let clamps: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "signal.owned_clamped")
+            .collect();
+        assert_eq!(clamps.len(), 2, "both conflicts surfaced as signals");
     }
 
     /// A venue that stays unreachable refuses the boot after bounded

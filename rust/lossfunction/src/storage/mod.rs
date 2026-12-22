@@ -641,39 +641,19 @@ impl Repository {
         Ok(())
     }
 
-    /// Replace the whole positions table with an account snapshot
-    /// (boot grounding): delete + insert in one transaction, announced by a
-    /// single `signal.live_grounded` audit row (not per-row noise). Rows the
-    /// account no longer holds disappear — that is the point.
-    pub async fn replace_positions(
-        &self,
-        positions: &[crate::broker::Position],
-        cash: Option<Price>,
-    ) -> Result<(), StorageError> {
+    /// Drop one ledger row entirely (ownership clamped to zero — the account
+    /// no longer holds what the ledger claimed).
+    pub async fn remove_position(&self, symbol: &Symbol) -> Result<(), StorageError> {
         let mut tx = self.write().await?;
-        sqlx::query("DELETE FROM positions")
+        sqlx::query("DELETE FROM positions WHERE symbol = ?1")
+            .bind(symbol.as_str())
             .execute(&mut *tx)
             .await?;
-        for position in positions {
-            sqlx::query(
-                "INSERT INTO positions (symbol, quantity, average_price, as_of) \
-                 VALUES (?1, ?2, ?3, ?4)",
-            )
-            .bind(position.symbol.as_str())
-            .bind(position.quantity)
-            .bind(money_to_int(position.average_price))
-            .bind(now_iso())
-            .execute(&mut *tx)
-            .await?;
-        }
         audit(
             &mut tx,
-            "signal.live_grounded",
-            "restore",
-            &serde_json::json!({
-                "positions": positions.len(),
-                "cash": cash.map(|value| value.to_string()),
-            }),
+            "position.removed",
+            symbol.as_str(),
+            &serde_json::json!({"reason": "ownership clamped to zero"}),
         )
         .await?;
         tx.commit().await?;
