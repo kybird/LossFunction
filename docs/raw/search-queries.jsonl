@@ -2,3 +2,11 @@
 {"ts":"2026-12-19T12:22:46.262Z","query":"KisAuth token 캐시 재발급 tokenP","grep":10,"semantic":0}
 {"ts":"2026-12-19T12:39:54.663Z","query":"Hermes hermes-agent 네트워크 모니터링","grep":11,"semantic":2}
 {"ts":"2026-12-19T13:30:30.203Z","query":"잔고 당일체결 TTTC8434R TTTC0081R tr_cont","grep":10,"semantic":2}
+{"ts":"2026-12-22T02:34:47.427Z","query":"EGW02007","grep":1,"semantic":2}
+{"ts":"2026-12-22T02:35:02.965Z","query":"kill switch","grep":11,"semantic":2}
+{"ts":"2026-12-22T02:35:25.625Z","query":"watch long poll","grep":8,"semantic":2}
+{"ts":"2026-12-22T02:35:41.161Z","query":"모드 전환 paper live","grep":19,"semantic":2}
+{"ts":"2026-12-22T02:48:24.039Z","query":"모의 크레드 KisItem run-local 크레드 주입","grep":15,"semantic":2}
+{"ts":"2026-12-22T02:54:51.118Z","query":"Repository 마이그레이션 SQLite 저장소 풀","grep":20,"semantic":2}
+{"ts":"2026-12-22T03:07:58.972Z","query":"rebuild_portfolio restore_persistent_state 실계좌 스냅샷","grep":4,"semantic":2}
+{"ts":"2026-12-22T03:20:21.330Z","query":"audit_since LIMIT 필터 순서 watch 커서","grep":13,"semantic":2}
