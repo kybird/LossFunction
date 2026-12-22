@@ -370,3 +370,6 @@
 {"ts":"2026-12-22T03:26:52.311Z","action":"done","title":"watch 이벤트 필터 SQL 이동"}
 {"ts":"2026-12-22T03:26:52.334Z","action":"milestone-done","title":"live 전환 결함 수습","detail":"멤버 4장 전원 종결 — 작업 완결·판정 별도(verdict)"}
 {"ts":"2026-12-22T03:36:53.146Z","action":"created","title":"hermes watch 루프 — realm 전환 감지"}
+{"ts":"2026-12-22T04:11:38.596Z","action":"created","title":"전략 소유 수량 장부 — 수동 보유 매도 보호"}
+{"ts":"2026-12-22T04:11:39.270Z","action":"claimed","title":"전략 소유 수량 장부 — 수동 보유 매도 보호","actor":"zcode"}
+{"ts":"2026-12-22T04:17:27.446Z","action":"done","title":"전략 소유 수량 장부 — 수동 보유 매도 보호"}
